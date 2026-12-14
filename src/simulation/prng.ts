@@ -1,5 +1,6 @@
 /**
- * Deterministic seeded PRNG utilities (mulberry32 + FNV-1a / Murmur-style hash).
+ * Deterministic seeded PRNG utilities (mulberry32 + FNV-1a / Murmur-style hash)
+ * and deterministic 2D spatial value noise (fBm) for galactic macro-regions.
  * Math.random() is strictly prohibited across the simulation.
  */
 
@@ -45,6 +46,78 @@ export function deriveSectorSeed(
   gridY: number,
 ): number {
   return hashStringToSeed(`${globalSeed}::SECTOR::${gridX},${gridY}`);
+}
+
+/**
+ * Deterministic integer lattice hash returning a uniform float in [0, 1).
+ */
+function hashLattice2D(ix: number, iy: number, seed: number): number {
+  let h = (Math.imul(ix, 374761393) + Math.imul(iy, 668265263) + Math.imul(seed, 1442695041)) | 0;
+  h = Math.imul(h ^ (h >>> 13), 1274126177);
+  h ^= h >>> 16;
+  return (h >>> 0) / 4294967296;
+}
+
+function quinticFade(t: number): number {
+  return t * t * t * (t * (t * 6 - 15) + 10);
+}
+
+function lerp(a: number, b: number, t: number): number {
+  return a + (b - a) * t;
+}
+
+/**
+ * Smooth deterministic 2D value noise returning a float in [0, 1].
+ */
+export function valueNoise2D(x: number, y: number, seed: number): number {
+  const x0 = Math.floor(x);
+  const y0 = Math.floor(y);
+  const fx = x - x0;
+  const fy = y - y0;
+
+  const u = quinticFade(fx);
+  const v = quinticFade(fy);
+
+  const n00 = hashLattice2D(x0, y0, seed);
+  const n10 = hashLattice2D(x0 + 1, y0, seed);
+  const n01 = hashLattice2D(x0, y0 + 1, seed);
+  const n11 = hashLattice2D(x0 + 1, y0 + 1, seed);
+
+  const nx0 = lerp(n00, n10, u);
+  const nx1 = lerp(n01, n11, u);
+  return lerp(nx0, nx1, v);
+}
+
+/**
+ * Multi-octave 2D fractional Brownian motion (fBm) value noise in [0, 1].
+ * Forms natural contiguous clusters, spiral arms, galactic voids, and nebula clouds.
+ */
+export function fbm2D(
+  x: number,
+  y: number,
+  seed: number,
+  octaves: number = 3,
+  lacunarity: number = 2.0,
+  gain: number = 0.5,
+): number {
+  let amplitude = 1;
+  let frequency = 1;
+  let total = 0;
+  let maxAmplitude = 0;
+
+  for (let i = 0; i < octaves; i++) {
+    total +=
+      valueNoise2D(
+        x * frequency,
+        y * frequency,
+        (seed + Math.imul(i + 1, 1013904223)) >>> 0,
+      ) * amplitude;
+    maxAmplitude += amplitude;
+    amplitude *= gain;
+    frequency *= lacunarity;
+  }
+
+  return maxAmplitude > 0 ? total / maxAmplitude : 0.5;
 }
 
 /**
