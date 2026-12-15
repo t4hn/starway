@@ -251,6 +251,27 @@ class SpaceAudioEngine {
     osc.stop(now + 0.44);
   }
 
+  playDocking(docked: boolean): void {
+    const ctx = this.ensureContext();
+    if (!ctx) return;
+    const now = ctx.currentTime;
+    const notes = docked ? [330.0, 493.88, 659.25] : [440.0, 293.66];
+    notes.forEach((freq, i) => {
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = docked ? 'sine' : 'triangle';
+      const t0 = now + i * (docked ? 0.075 : 0.065);
+      osc.frequency.setValueAtTime(freq, t0);
+      gain.gain.setValueAtTime(0.001, t0);
+      gain.gain.linearRampToValueAtTime(docked ? 0.055 : 0.05, t0 + 0.02);
+      gain.gain.exponentialRampToValueAtTime(0.001, t0 + (docked ? 0.34 : 0.2));
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start(t0);
+      osc.stop(t0 + (docked ? 0.36 : 0.22));
+    });
+  }
+
   playUiTick(): void {
     const ctx = this.ensureContext();
     if (!ctx) return;

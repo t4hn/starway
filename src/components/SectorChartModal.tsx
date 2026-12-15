@@ -1,8 +1,11 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Bookmark,
+  Check,
   Crosshair,
+  Home,
   Minus,
+  Pencil,
   Plus,
   RefreshCw,
   Sparkles,
@@ -38,6 +41,8 @@ export interface SectorChartModalProps {
   onGenerateNewSeed: () => void;
   onApplyCustomSeed: (seed: string) => void;
   onToggleBookmark: (gridX: number, gridY: number) => void;
+  onSetHomeBase: (gridX: number, gridY: number, stationName?: string) => void;
+  onRenameHomeBase: (stationName: string) => void;
 }
 
 const BASE_HEX_RADIUS = 22;
@@ -87,6 +92,8 @@ export const SectorChartModal: React.FC<SectorChartModalProps> = ({
   onGenerateNewSeed,
   onApplyCustomSeed,
   onToggleBookmark,
+  onSetHomeBase,
+  onRenameHomeBase,
 }) => {
   const [selectedCoords, setSelectedCoords] = useState<{
     x: number;
@@ -95,6 +102,9 @@ export const SectorChartModal: React.FC<SectorChartModalProps> = ({
   const [sideTab, setSideTab] = useState<SidePanelTab>('INSPECTOR');
   const [seedDraft, setSeedDraft] = useState<string>(state.globalSeed);
   const [zoomPercent, setZoomPercent] = useState<number>(115);
+  const [confirmingRelocate, setConfirmingRelocate] = useState<boolean>(false);
+  const [editingStationName, setEditingStationName] = useState<boolean>(false);
+  const [stationNameDraft, setStationNameDraft] = useState<string>('');
 
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const viewportRef = useRef<HTMLDivElement | null>(null);
@@ -191,6 +201,7 @@ export const SectorChartModal: React.FC<SectorChartModalProps> = ({
 
     let selectedCenter: { x: number; y: number } | null = null;
     let currentCenter: { x: number; y: number } | null = null;
+    let homeCenter: { x: number; y: number } | null = null;
 
     for (let q = startQ; q <= endQ; q++) {
       const startR = Math.floor(minPy / SQRT3 - 0.5 * q) - 1;
@@ -217,9 +228,14 @@ export const SectorChartModal: React.FC<SectorChartModalProps> = ({
         const isCurrent = q === state.currentGridX && r === state.currentGridY;
         const isSelected = q === selectedCoords.x && r === selectedCoords.y;
         const isBookmarked = Boolean(state.bookmarks[key]);
+        const isHome =
+          state.homeBase !== null &&
+          state.homeBase.q === q &&
+          state.homeBase.r === r;
 
         if (isSelected) selectedCenter = { x: midX, y: midY };
         if (isCurrent) currentCenter = { x: midX, y: midY };
+        if (isHome) homeCenter = { x: midX, y: midY };
 
         // Hex fill based on strict fog of war
         traceFlatTopHex(midX, midY, drawR);
@@ -462,6 +478,41 @@ export const SectorChartModal: React.FC<SectorChartModalProps> = ({
       }
     }
 
+    // Distinct Home Base Beacon highlight & iconic Home Beacon glyph on top of borders
+    if (homeCenter) {
+      ctx.save();
+      traceFlatTopHex(homeCenter.x, homeCenter.y, Math.max(2, drawR - 1.2));
+      ctx.strokeStyle = 'rgba(251, 191, 36, 0.85)';
+      ctx.lineWidth = 1.65;
+      ctx.stroke();
+
+      // Crisp golden Home Beacon house-spire glyph perched at top-center of hex
+      const s = Math.max(3.6, Math.min(6.4, hexR * 0.24));
+      const hx = homeCenter.x;
+      const hy = homeCenter.y - apothem * 0.62;
+
+      ctx.fillStyle = '#04070F';
+      ctx.beginPath();
+      ctx.arc(hx, hy, s * 1.15, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.fillStyle = '#FBBF24';
+      ctx.strokeStyle = '#FEF3C7';
+      ctx.lineWidth = 0.9;
+      ctx.beginPath();
+      ctx.moveTo(hx, hy - s * 0.92);
+      ctx.lineTo(hx + s * 0.95, hy - s * 0.05);
+      ctx.lineTo(hx + s * 0.62, hy - s * 0.05);
+      ctx.lineTo(hx + s * 0.62, hy + s * 0.78);
+      ctx.lineTo(hx - s * 0.62, hy + s * 0.78);
+      ctx.lineTo(hx - s * 0.62, hy - s * 0.05);
+      ctx.lineTo(hx - s * 0.95, hy - s * 0.05);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+      ctx.restore();
+    }
+
     // Crisp current-ship inner accent & selected-hex outline rendered on top of interlocking borders
     if (currentCenter) {
       ctx.save();
@@ -593,6 +644,11 @@ export const SectorChartModal: React.FC<SectorChartModalProps> = ({
     panToSector(state.currentGridX, state.currentGridY, 1.05);
   }, [panToSector, state.currentGridX, state.currentGridY]);
 
+  const centerOnHome = useCallback(() => {
+    if (!state.homeBase) return;
+    panToSector(state.homeBase.q, state.homeBase.r, 1.05);
+  }, [panToSector, state.homeBase]);
+
   const adjustZoom = useCallback(
     (factor: number) => {
       cancelPanAnimation();
@@ -615,6 +671,8 @@ export const SectorChartModal: React.FC<SectorChartModalProps> = ({
     setSelectedCoords({ x: state.currentGridX, y: state.currentGridY });
     setSeedDraft(state.globalSeed);
     setSideTab('INSPECTOR');
+    setConfirmingRelocate(false);
+    setEditingStationName(false);
     const shipPlane = axialToHexPlane(state.currentGridX, state.currentGridY);
     cameraRef.current = {
       cx: shipPlane.x,
@@ -630,6 +688,11 @@ export const SectorChartModal: React.FC<SectorChartModalProps> = ({
     state.globalSeed,
     cancelPanAnimation,
   ]);
+
+  useEffect(() => {
+    setConfirmingRelocate(false);
+    setEditingStationName(false);
+  }, [selectedCoords.x, selectedCoords.y]);
 
   // Canvas resize observer & redraw (deferred to rAF to prevent ResizeObserver loop errors)
   useEffect(() => {
@@ -1002,6 +1065,10 @@ export const SectorChartModal: React.FC<SectorChartModalProps> = ({
   const isSelectedCurrent =
     selectedCoords.x === state.currentGridX &&
     selectedCoords.y === state.currentGridY;
+  const isSelectedHome =
+    state.homeBase !== null &&
+    state.homeBase.q === selectedCoords.x &&
+    state.homeBase.r === selectedCoords.y;
   const isSelectedBookmarked = Boolean(state.bookmarks[selKey]);
   const canBookmarkSelected =
     selectedDiscovery === 'VISITED' || selectedDiscovery === 'SCANNED';
@@ -1099,6 +1166,17 @@ export const SectorChartModal: React.FC<SectorChartModalProps> = ({
 
               {/* Floating Pan/Zoom Controls (bottom-right of chart viewport) */}
               <div className="absolute bottom-3 right-3 flex items-center gap-1.5">
+                {state.homeBase && (
+                  <button
+                    type="button"
+                    onClick={centerOnHome}
+                    aria-label="Center chart on Home System"
+                    className="h-10 px-3 rounded-lg border border-amber-500/50 bg-[#171208]/92 hover:bg-[#241B0B] text-xs font-display font-medium text-amber-200 flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap"
+                  >
+                    <Home className="w-4 h-4 text-amber-400 shrink-0" />
+                    <span className="hidden sm:inline">Center on Home</span>
+                  </button>
+                )}
                 <button
                   type="button"
                   onClick={centerOnShip}
@@ -1138,6 +1216,10 @@ export const SectorChartModal: React.FC<SectorChartModalProps> = ({
                 <span className="inline-flex items-center gap-1.5">
                   <span className="w-2.5 h-2.5 rounded-xs bg-sky-400 inline-block" />
                   Ship
+                </span>
+                <span className="inline-flex items-center gap-1.5">
+                  <Home className="w-3 h-3 text-amber-400" />
+                  Home
                 </span>
                 <span className="inline-flex items-center gap-1.5">
                   <span className="w-2.5 h-2.5 rounded-xs bg-[#101D36] border border-slate-600 inline-block" />
@@ -1246,6 +1328,134 @@ export const SectorChartModal: React.FC<SectorChartModalProps> = ({
                           {formatRegionLabel(selectedSector.regionKind)}
                         </p>
                       </div>
+
+                      {/* Home Base / Frontier Outpost Assignment */}
+                      {isSelectedHome && state.homeBase ? (
+                        <div className="rounded-lg border border-amber-500/45 bg-amber-950/20 px-3 py-2.5 space-y-2">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="inline-flex items-center gap-1.5 font-mono text-[10.5px] text-amber-300 uppercase tracking-wider">
+                              <Home className="w-3.5 h-3.5 text-amber-400" />
+                              Home System
+                            </span>
+                            {!editingStationName && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setStationNameDraft(state.homeBase?.stationName ?? '');
+                                  setEditingStationName(true);
+                                }}
+                                className="font-mono text-[10.5px] text-slate-400 hover:text-amber-200 flex items-center gap-1 cursor-pointer"
+                              >
+                                <Pencil className="w-3 h-3" />
+                                Rename
+                              </button>
+                            )}
+                          </div>
+
+                          {editingStationName ? (
+                            <form
+                              onSubmit={(e) => {
+                                e.preventDefault();
+                                onRenameHomeBase(stationNameDraft);
+                                setEditingStationName(false);
+                              }}
+                              className="flex items-center gap-1.5"
+                            >
+                              <input
+                                type="text"
+                                value={stationNameDraft}
+                                onChange={(e) => setStationNameDraft(e.target.value)}
+                                maxLength={28}
+                                aria-label="Outpost name"
+                                className="flex-1 min-w-0 h-8 px-2 rounded-md border border-slate-700 bg-[#050811] font-mono text-xs text-slate-100 focus:outline-none focus:border-amber-400"
+                              />
+                              <button
+                                type="submit"
+                                aria-label="Save outpost name"
+                                className="h-8 px-2 rounded-md bg-amber-400 hover:bg-amber-300 text-[#050811] flex items-center justify-center cursor-pointer"
+                              >
+                                <Check className="w-3.5 h-3.5" />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setEditingStationName(false)}
+                                className="h-8 px-2 rounded-md border border-slate-700 text-slate-400 hover:text-slate-200 flex items-center justify-center cursor-pointer"
+                              >
+                                <X className="w-3.5 h-3.5" />
+                              </button>
+                            </form>
+                          ) : (
+                            <div>
+                              <div className="font-display text-sm font-semibold text-amber-200 truncate">
+                                {state.homeBase.stationName}
+                              </div>
+                              {selectedSector.planets[state.homeBase.planetIndex] && (
+                                <div className="font-mono text-[10.5px] text-slate-400 mt-0.5">
+                                  Orbiting{' '}
+                                  {
+                                    selectedSector.planets[
+                                      state.homeBase.planetIndex
+                                    ].name
+                                  }
+                                </div>
+                              )}
+                            </div>
+                          )}
+                        </div>
+                      ) : selectedSector.planets.length > 0 ? (
+                        confirmingRelocate && state.homeBase ? (
+                          <div className="rounded-lg border border-amber-500/45 bg-amber-950/20 px-3 py-2.5 space-y-2">
+                            <p className="text-xs text-amber-200 leading-snug">
+                              Relocate{' '}
+                              <span className="font-semibold">
+                                {state.homeBase.stationName}
+                              </span>{' '}
+                              from ({state.homeBase.q}, {state.homeBase.r}) to{' '}
+                              {selectedSector.name}?
+                            </p>
+                            <div className="flex items-center gap-2">
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  onSetHomeBase(
+                                    selectedSector.gridX,
+                                    selectedSector.gridY,
+                                  );
+                                  setConfirmingRelocate(false);
+                                }}
+                                className="flex-1 h-8 px-2.5 rounded-md bg-amber-400 hover:bg-amber-300 text-[#050811] font-display text-xs font-semibold cursor-pointer whitespace-nowrap"
+                              >
+                                Confirm Relocate
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setConfirmingRelocate(false)}
+                                className="h-8 px-2.5 rounded-md border border-slate-700 bg-[#0D172B] text-xs text-slate-300 cursor-pointer"
+                              >
+                                Cancel
+                              </button>
+                            </div>
+                          </div>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              if (state.homeBase) {
+                                setConfirmingRelocate(true);
+                              } else {
+                                onSetHomeBase(
+                                  selectedSector.gridX,
+                                  selectedSector.gridY,
+                                );
+                              }
+                            }}
+                            className="w-full h-9 px-3 rounded-lg border border-amber-500/40 bg-amber-950/20 hover:bg-amber-950/40 text-amber-200 font-display text-xs font-medium flex items-center justify-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap"
+                          >
+                            <Home className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                            Set as Home System
+                          </button>
+                        )
+                      ) : null}
 
                       {/* Key astronomical metrics */}
                       <div className="grid grid-cols-2 gap-3 pt-3 border-t border-slate-800/80">
@@ -1446,6 +1656,35 @@ export const SectorChartModal: React.FC<SectorChartModalProps> = ({
                     Tap any bookmark or notable discovery to smoothly pan and
                     center the Star Chart onto its coordinates.
                   </p>
+
+                  {/* Home System Quick Jump */}
+                  {state.homeBase && (
+                    <div>
+                      <div className="flex items-center justify-between text-[11px] font-mono text-amber-300/95 uppercase tracking-wider mb-2">
+                        <span className="flex items-center gap-1.5">
+                          <Home className="w-3 h-3" />
+                          Home Base
+                        </span>
+                        <span className="tabular-nums">
+                          ({state.homeBase.q}, {state.homeBase.r})
+                        </span>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={centerOnHome}
+                        className="w-full text-left px-3 py-2.5 rounded-lg border border-amber-500/45 bg-amber-950/25 hover:bg-amber-950/45 transition-colors cursor-pointer"
+                      >
+                        <div className="font-display text-xs font-semibold text-amber-200 truncate">
+                          {state.homeBase.stationName}
+                        </div>
+                        <div className="font-mono text-[10px] text-slate-400 mt-0.5 truncate">
+                          {state.sectors[
+                            sectorKey(state.homeBase.q, state.homeBase.r)
+                          ]?.name ?? `Sector (${state.homeBase.q}, ${state.homeBase.r})`}
+                        </div>
+                      </button>
+                    </div>
+                  )}
 
                   {/* User Pinned Sectors */}
                   <div>

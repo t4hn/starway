@@ -281,6 +281,7 @@ export function updateSectorPhenomena(
   worldTime: number,
   dt: number,
   freezeShipInteractions = false,
+  sensorRangeMultiplier = 1.0,
 ): PhenomenaTickResult {
   const baseState =
     prevState.sectorKey === sector.key
@@ -329,11 +330,12 @@ export function updateSectorPhenomena(
     kind: CosmicPhenomenonKind;
     name: string;
   }> = [];
+  const safeSensorMult = Math.max(0.5, sensorRangeMultiplier);
   for (const phen of baseState.activePhenomena) {
     const pos = getPhenomenonPosition(phen, sector, worldTime);
     const dist = Math.hypot(ship.x - pos.x, ship.y - pos.y);
     if (
-      dist <= phen.scanRadius &&
+      dist <= phen.scanRadius * safeSensorMult &&
       !sector.sightedPhenomena.includes(phen.kind) &&
       !newlySightedPhenomena.some((n) => n.kind === phen.kind)
     ) {

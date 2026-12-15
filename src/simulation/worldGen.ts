@@ -7,9 +7,11 @@ import {
   EccentricCometData,
   GalacticRegionKind,
   GalaxyConfig,
+  HomeBaseConfig,
   MoonData,
   NavigationWaypoint,
   NebulaRegionInfo,
+  OrbitalOutpostData,
   PhysicalAsteroidData,
   PlanetCategory,
   PlanetData,
@@ -44,6 +46,10 @@ export const START_GRID_X = 16;
 export const START_GRID_Y = 16;
 export const SECTOR_SIZE = SECTOR_HEX_RADIUS * 2;
 export const HALF_SECTOR = SECTOR_HEX_RADIUS;
+
+export const DEFAULT_STATION_NAME = 'Helios Anchorage';
+export const OUTPOST_DOCKING_RING_RADIUS = 220;
+export const OUTPOST_STATION_RADIUS = 44;
 
 export const GALAXY_MODIFIER_BOUNDS = {
   starDensity: { min: 0.25, max: 2.0, step: 0.05, default: 1.0 },
@@ -1827,6 +1833,146 @@ export function getPhenomenonPosition(
   return { x: phenomenon.x, y: phenomenon.y };
 }
 
+const PLANET_HABITABILITY_SCORE: Record<PlanetCategory, number> = {
+  TERRAN: 100,
+  OCEANIC: 90,
+  ARID: 72,
+  FROZEN: 52,
+  SCORCHED: 40,
+  VOLCANIC: 30,
+  ICE_GIANT: 24,
+  GAS_GIANT: 18,
+};
+
+/**
+ * Deterministically picks the most habitable / primary planet index in a star system
+ * to anchor the player's Frontier Outpost. Returns -1 if the sector has no planets.
+ */
+export function selectHomeOutpostPlanetIndex(sector: SectorData): number {
+  if (sector.planets.length === 0) return -1;
+  let bestIdx = 0;
+  let bestScore = -Infinity;
+  for (let i = 0; i < sector.planets.length; i++) {
+    const p = sector.planets[i];
+    // Favor most habitable category; gentle tie-break toward inner/primary planets
+    const score = PLANET_HABITABILITY_SCORE[p.category] - i * 0.05;
+    if (score > bestScore) {
+      bestScore = score;
+      bestIdx = i;
+    }
+  }
+  return bestIdx;
+}
+
+/**
+ * Sanitizes a player-chosen Frontier Outpost name.
+ */
+export function sanitizeStationName(raw: unknown): string {
+  if (typeof raw !== 'string') return DEFAULT_STATION_NAME;
+  const trimmed = raw.trim().replace(/\s+/g, ' ').slice(0, 32);
+  return trimmed.length > 0 ? trimmed : DEFAULT_STATION_NAME;
+}
+
+/**
+ * Deterministically derives the player's Orbital Outpost descriptor for a sector
+ * when that sector is designated as the Home System.
+ */
+export function getSectorOutpost(
+  sector: SectorData,
+  homeBase: HomeBaseConfig | null,
+): OrbitalOutpostData | null {
+  if (!homeBase) return null;
+  if (homeBase.q !== sector.gridX || homeBase.r !== sector.gridY) return null;
+  if (sector.planets.length === 0) return null;
+
+  const clampedIdx =
+    Number.isInteger(homeBase.planetIndex) &&
+    homeBase.planetIndex >= 0 &&
+    homeBase.planetIndex < sector.planets.length
+      ? homeBase.planetIndex
+      : selectHomeOutpostPlanetIndex(sector);
+
+  const planet = sector.planets[clampedIdx];
+  if (!planet) return null;
+
+  const outerRingRadius =
+    planet.hasRings && planet.ringBands.length > 0
+      ? planet.radius *
+        planet.ringBands[planet.ringBands.length - 1].outerScale
+      : planet.radius;
+
+  let farthestMoonOrbit = 0;
+  for (const moon of planet.moons) {
+    if (moon.orbitRadius > farthestMoonOrbit) {
+      farthestMoonOrbit = moon.orbitRadius;
+    }
+  }
+
+  // Stable high orbit clear of atmosphere, rings, and moons while staying inside co-moving frame
+  const desiredOrbit = Math.max(
+    planet.radius * 2.55,
+    planet.radius + 172,
+    outerRingRadius + 92,
+    farthestMoonOrbit > 0 ? farthestMoonOrbit + 66 : 0,
+  );
+  const maxSafeOrbit = Math.max(
+    planet.radius + 150,
+    planet.gravitySphereRadius - 48,
+  );
+  const orbitRadius = Math.min(desiredOrbit, maxSafeOrbit);
+
+  const rng = new SeededRng((planet.seed ^ 0x484f4d45) >>> 0);
+  const initialAngle = rng.range(0, Math.PI * 2);
+  // Gentle circular orbital angular velocity around the planet (~24-30 u/s tangential speed)
+  const orbitSpeed = 24 / Math.max(180, orbitRadius);
+
+  return {
+    id: `${sector.key}-home-outpost`,
+    sectorKey: sector.key,
+    q: sector.gridX,
+    r: sector.gridY,
+    planetId: planet.id,
+    planetIndex: clampedIdx,
+    stationName: sanitizeStationName(homeBase.stationName),
+    orbitRadius,
+    orbitSpeed,
+    initialAngle,
+    dockingRingRadius: OUTPOST_DOCKING_RING_RADIUS,
+    stationRadius: OUTPOST_STATION_RADIUS,
+  };
+}
+
+/**
+ * Deterministic world position of the player's Frontier Outpost orbiting its host planet.
+ */
+export function getOutpostPosition(
+  outpost: OrbitalOutpostData,
+  planet: PlanetData,
+  worldTime: number,
+): Vec2 {
+  const planetPos = getPlanetPosition(planet, worldTime);
+  const angle = outpost.initialAngle + worldTime * outpost.orbitSpeed;
+  return {
+    x: planetPos.x + Math.cos(angle) * outpost.orbitRadius,
+    y: planetPos.y + Math.sin(angle) * outpost.orbitRadius,
+  };
+}
+
+/**
+ * Orbital velocity of the Frontier Outpost relative to its host planet's co-moving frame.
+ */
+export function getOutpostRelativeVelocity(
+  outpost: OrbitalOutpostData,
+  worldTime: number,
+): Vec2 {
+  const angle = outpost.initialAngle + worldTime * outpost.orbitSpeed;
+  const tangential = outpost.orbitRadius * outpost.orbitSpeed;
+  return {
+    x: -Math.sin(angle) * tangential,
+    y: Math.cos(angle) * tangential,
+  };
+}
+
 /**
  * Resolves the live world position & radius of an active NavigationWaypoint in a sector.
  */
@@ -1835,8 +1981,20 @@ export function resolveWaypointTarget(
   waypoint: NavigationWaypoint | null,
   worldTime: number,
   phenomenaState?: SectorPhenomenaState,
+  homeBase?: HomeBaseConfig | null,
 ): { pos: Vec2; radius: number } | null {
   if (!waypoint || waypoint.sectorKey !== sector.key) return null;
+
+  if (waypoint.targetKind === 'OUTPOST') {
+    const outpost = getSectorOutpost(sector, homeBase ?? null);
+    if (!outpost || outpost.id !== waypoint.targetId) return null;
+    const planet = sector.planets[outpost.planetIndex];
+    if (!planet) return null;
+    return {
+      pos: getOutpostPosition(outpost, planet, worldTime),
+      radius: outpost.dockingRingRadius * 0.55,
+    };
+  }
 
   if (waypoint.targetKind === 'STAR') {
     const star = sector.stars.find((s) => s.id === waypoint.targetId);

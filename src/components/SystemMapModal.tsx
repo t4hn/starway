@@ -1,24 +1,30 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Check,
   Crosshair,
+  Home,
   LocateFixed,
   Maximize2,
   Minus,
   Navigation,
+  Pencil,
   Plus,
   X,
 } from 'lucide-react';
 import {
+  HomeBaseConfig,
   NavigationWaypoint,
   UniverseState,
   WaypointTargetKind,
 } from '../types/universe';
+import { drawShipHullMiniSilhouette } from '../canvas/renderer';
 import { getCurrentSector } from '../simulation/engine';
 import {
   getHexVertices,
   HEX_EDGE_DEFS,
   SECTOR_HEX_RADIUS,
 } from '../simulation/hexMath';
+import { getActiveShipSpec } from '../simulation/ships';
 import {
   formatBioSpeciesName,
   formatPhenomenonKindName,
@@ -28,9 +34,11 @@ import {
   formatStarClassification,
   getAsteroidTransform,
   getMoonPosition,
+  getOutpostPosition,
   getPhenomenonAccentColor,
   getPhenomenonPosition,
   getPlanetPosition,
+  getSectorOutpost,
   getStarPosition,
   resolveWaypointTarget,
 } from '../simulation/worldGen';
@@ -38,11 +46,14 @@ import {
 export interface SystemMapModalProps {
   isOpen: boolean;
   getLiveState: () => UniverseState;
+  homeBase: HomeBaseConfig | null;
   activeWaypoint: NavigationWaypoint | null;
   showBioSignatures?: boolean;
   showPhenomena?: boolean;
   onClose: () => void;
   onSetWaypoint: (waypoint: NavigationWaypoint | null) => void;
+  onSetHomeBase: (gridX: number, gridY: number, stationName?: string) => void;
+  onRenameHomeBase: (stationName: string) => void;
 }
 
 interface TargetEntry {
@@ -67,11 +78,14 @@ function formatDistance(dist: number): string {
 export const SystemMapModal: React.FC<SystemMapModalProps> = ({
   isOpen,
   getLiveState,
+  homeBase,
   activeWaypoint,
   showBioSignatures = true,
   showPhenomena = true,
   onClose,
   onSetWaypoint,
+  onSetHomeBase,
+  onRenameHomeBase,
 }) => {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const canvasWrapRef = useRef<HTMLDivElement | null>(null);
@@ -120,11 +134,19 @@ export const SystemMapModal: React.FC<SystemMapModalProps> = ({
 
   // Live HUD distance readout refreshed gently at ~8Hz while modal is open
   const [liveDistanceText, setLiveDistanceText] = useState<string>('');
+  const [confirmingRelocate, setConfirmingRelocate] = useState<boolean>(false);
+  const [editingStationName, setEditingStationName] = useState<boolean>(false);
+  const [stationNameDraft, setStationNameDraft] = useState<string>('');
 
   const initialState = isOpen ? getLiveState() : null;
   const sector = initialState ? getCurrentSector(initialState) : null;
+  const sectorOutpost = sector ? getSectorOutpost(sector, homeBase) : null;
+  const isCurrentHomeSystem = Boolean(
+    sector && homeBase && homeBase.q === sector.gridX && homeBase.r === sector.gridY,
+  );
+  const canHostOutpost = Boolean(sector && sector.planets.length > 0);
 
-  // Build manifest of all selectable bodies, phenomena, and comets in the current sector
+  // Build manifest of all selectable bodies, outpost, phenomena, and comets in the current sector
   const activePhenomenaList =
     initialState && sector && initialState.phenomenaState.sectorKey === sector.key
       ? initialState.phenomenaState.activePhenomena
@@ -137,6 +159,18 @@ export const SystemMapModal: React.FC<SystemMapModalProps> = ({
   const targetManifest = useMemo<TargetEntry[]>(() => {
     if (!sector) return [];
     const list: TargetEntry[] = [];
+    if (sectorOutpost) {
+      const hostPlanet = sector.planets[sectorOutpost.planetIndex];
+      list.push({
+        kind: 'OUTPOST',
+        id: sectorOutpost.id,
+        label: sectorOutpost.stationName,
+        sublabel: hostPlanet
+          ? `Frontier Outpost · Orbiting ${hostPlanet.name}`
+          : 'Frontier Outpost · Home Base',
+        color: '#FBBF24',
+      });
+    }
     for (const phen of activePhenomenaList) {
       list.push({
         kind: 'PHENOMENON',
@@ -198,7 +232,7 @@ export const SystemMapModal: React.FC<SystemMapModalProps> = ({
       });
     }
     return list;
-  }, [sector, activePhenomenaList, activeCometsList]);
+  }, [sector, sectorOutpost, activePhenomenaList, activeCometsList]);
 
   const computeFitZoom = useCallback((w: number, h: number) => {
     const minDim = Math.max(180, Math.min(w, h));
@@ -262,10 +296,12 @@ export const SystemMapModal: React.FC<SystemMapModalProps> = ({
     return () => window.removeEventListener('keydown', onKey);
   }, [isOpen, onClose]);
 
-  // Reset camera framing whenever modal opens
+  // Reset camera framing & inline home-base editors whenever modal opens
   useEffect(() => {
     if (isOpen) {
       camRef.current.initialized = false;
+      setConfirmingRelocate(false);
+      setEditingStationName(false);
     }
   }, [isOpen]);
 
@@ -493,6 +529,7 @@ export const SystemMapModal: React.FC<SystemMapModalProps> = ({
             state.activeWaypoint,
             state.worldTime,
             state.phenomenaState,
+            state.homeBase,
           );
           const shipSx = toScreenX(state.ship.x);
           const shipSy = toScreenY(state.ship.y);
@@ -632,6 +669,84 @@ export const SystemMapModal: React.FC<SystemMapModalProps> = ({
             ctx.fillStyle = isWp ? '#6EE7B7' : 'rgba(203, 213, 225, 0.78)';
             const shortName = planet.name.split(' ').pop() ?? planet.name;
             ctx.fillText(z > 0.045 ? planet.name : shortName, px, py + pr + 5);
+          }
+
+          // Home Base Frontier Outpost schematic marker
+          const curOutpost = getSectorOutpost(curSector, state.homeBase);
+          if (
+            curOutpost &&
+            curOutpost.planetIndex >= 0 &&
+            curOutpost.planetIndex < curSector.planets.length
+          ) {
+            const hostPlanet = curSector.planets[curOutpost.planetIndex];
+            const hpPos = getPlanetPosition(hostPlanet, state.worldTime);
+            const oPos = getOutpostPosition(curOutpost, hostPlanet, state.worldTime);
+            const ox = toScreenX(oPos.x);
+            const oy = toScreenY(oPos.y);
+            const hpSx = toScreenX(hpPos.x);
+            const hpSy = toScreenY(hpPos.y);
+
+            // Station orbital track around host planet
+            const oOrbR = curOutpost.orbitRadius * z;
+            if (oOrbR > 5) {
+              ctx.save();
+              ctx.setLineDash([3, 3]);
+              ctx.strokeStyle = 'rgba(251, 191, 36, 0.35)';
+              ctx.lineWidth = 1;
+              ctx.beginPath();
+              ctx.arc(hpSx, hpSy, oOrbR, 0, Math.PI * 2);
+              ctx.stroke();
+              ctx.restore();
+            }
+
+            // Faint 220u docking ring when zoomed in
+            const dockR = curOutpost.dockingRingRadius * z;
+            if (dockR >= 4) {
+              ctx.strokeStyle = state.ship.isDocked
+                ? 'rgba(52, 211, 153, 0.65)'
+                : 'rgba(251, 191, 36, 0.38)';
+              ctx.lineWidth = 1.1;
+              ctx.beginPath();
+              ctx.arc(ox, oy, dockR, 0, Math.PI * 2);
+              ctx.stroke();
+            }
+
+            // Crisp geometric station icon
+            ctx.save();
+            ctx.translate(ox, oy);
+            ctx.strokeStyle = '#38BDF8';
+            ctx.lineWidth = 1.6;
+            ctx.beginPath();
+            ctx.moveTo(-8, 0);
+            ctx.lineTo(8, 0);
+            ctx.stroke();
+
+            ctx.fillStyle = state.ship.isDocked ? '#34D399' : '#FBBF24';
+            ctx.strokeStyle = '#040812';
+            ctx.lineWidth = 1;
+            ctx.beginPath();
+            ctx.moveTo(0, -5.5);
+            ctx.lineTo(5.5, 0);
+            ctx.lineTo(0, 5.5);
+            ctx.lineTo(-5.5, 0);
+            ctx.closePath();
+            ctx.fill();
+            ctx.stroke();
+            ctx.restore();
+
+            const isOutpostWp =
+              state.activeWaypoint?.targetKind === 'OUTPOST' &&
+              state.activeWaypoint.targetId === curOutpost.id;
+            if (isOutpostWp) {
+              ctx.strokeStyle = '#34D399';
+              ctx.lineWidth = 2;
+              ctx.beginPath();
+              ctx.arc(ox, oy, 10, 0, Math.PI * 2);
+              ctx.stroke();
+            }
+
+            ctx.fillStyle = isOutpostWp || state.ship.isDocked ? '#6EE7B7' : '#FDE68A';
+            ctx.fillText(curOutpost.stationName, ox, oy + 9);
           }
 
           // Deep-Space Natural POIs
@@ -932,30 +1047,33 @@ export const SystemMapModal: React.FC<SystemMapModalProps> = ({
             });
           }
 
-          // Player Ship position & heading chevron
+          // Player Ship position & hull-matched silhouette
+          const activeSpec = getActiveShipSpec(
+            state.hangarShips,
+            state.activeShipId,
+          );
           ctx.save();
           ctx.translate(shipSx, shipSy);
           ctx.rotate(state.ship.angle);
 
           // Soft beacon pulse
           const shipPulse = (state.worldTime * 0.9) % 1;
-          ctx.strokeStyle = `rgba(56, 189, 248, ${((1 - shipPulse) * 0.55).toFixed(3)})`;
+          const isHeavyCruiser = activeSpec.hullType === 'HEAVY_CRUISER';
+          ctx.strokeStyle = isHeavyCruiser
+            ? `rgba(74, 222, 128, ${((1 - shipPulse) * 0.6).toFixed(3)})`
+            : `rgba(56, 189, 248, ${((1 - shipPulse) * 0.55).toFixed(3)})`;
           ctx.lineWidth = 1.4;
           ctx.beginPath();
           ctx.arc(0, 0, 7 + shipPulse * 14, 0, Math.PI * 2);
           ctx.stroke();
 
-          ctx.fillStyle = '#38BDF8';
-          ctx.strokeStyle = '#E0F2FE';
-          ctx.lineWidth = 1.2;
-          ctx.beginPath();
-          ctx.moveTo(9, 0);
-          ctx.lineTo(-6, -5.5);
-          ctx.lineTo(-3, 0);
-          ctx.lineTo(-6, 5.5);
-          ctx.closePath();
-          ctx.fill();
-          ctx.stroke();
+          drawShipHullMiniSilhouette(
+            ctx,
+            activeSpec.hullType,
+            1.45,
+            isHeavyCruiser ? '#16A34A' : '#38BDF8',
+            isHeavyCruiser ? '#BBF7D0' : '#E0F2FE',
+          );
           ctx.restore();
 
           // Update waypoint distance readout gently (~8Hz)
@@ -997,6 +1115,28 @@ export const SystemMapModal: React.FC<SystemMapModalProps> = ({
 
     let bestDist = 28; // generous touch hit target in CSS pixels
     let bestTarget: TargetEntry | null = null;
+
+    // Frontier Outpost (high priority hit target in Home System)
+    const curOutpost = getSectorOutpost(curSector, state.homeBase);
+    if (
+      curOutpost &&
+      curOutpost.planetIndex >= 0 &&
+      curOutpost.planetIndex < curSector.planets.length
+    ) {
+      const hostPlanet = curSector.planets[curOutpost.planetIndex];
+      const oPos = getOutpostPosition(curOutpost, hostPlanet, state.worldTime);
+      const d = Math.hypot(toScreenX(oPos.x) - tapX, toScreenY(oPos.y) - tapY);
+      if (d < 24) {
+        bestDist = d;
+        bestTarget = {
+          kind: 'OUTPOST',
+          id: curOutpost.id,
+          label: curOutpost.stationName,
+          sublabel: `Frontier Outpost · Orbiting ${hostPlanet.name}`,
+          color: '#FBBF24',
+        };
+      }
+    }
 
     // Prioritize moons when zoomed in so tapping near a planet can pick a moon
     if (cam.zoom >= 0.038) {
@@ -1281,8 +1421,129 @@ export const SystemMapModal: React.FC<SystemMapModalProps> = ({
             </div>
           </div>
 
-          {/* Right / Bottom Celestial Body & Waypoint Panel */}
-          <div className="w-full md:w-72 border-t md:border-t-0 md:border-l border-slate-800/90 bg-[#091224] flex flex-col max-h-[38%] md:max-h-none shrink-0">
+          {/* Right / Bottom Celestial Body, Home Base & Waypoint Panel */}
+          <div className="w-full md:w-76 border-t md:border-t-0 md:border-l border-slate-800/90 bg-[#091224] flex flex-col max-h-[42%] md:max-h-none shrink-0">
+            {/* Home Base / Frontier Outpost Control Bar */}
+            <div className="px-4 py-3 border-b border-slate-800/80 bg-[#0B162C]/75 shrink-0">
+              {isCurrentHomeSystem && homeBase ? (
+                <div className="space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-1.5 font-mono text-[10.5px] text-amber-300 tracking-wide">
+                      <Home className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                      HOME SYSTEM
+                    </div>
+                    {!editingStationName && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setStationNameDraft(homeBase.stationName);
+                          setEditingStationName(true);
+                        }}
+                        className="font-mono text-[10.5px] text-slate-400 hover:text-sky-300 flex items-center gap-1 cursor-pointer"
+                      >
+                        <Pencil className="w-3 h-3" />
+                        Rename
+                      </button>
+                    )}
+                  </div>
+
+                  {editingStationName ? (
+                    <form
+                      onSubmit={(e) => {
+                        e.preventDefault();
+                        onRenameHomeBase(stationNameDraft);
+                        setEditingStationName(false);
+                      }}
+                      className="flex items-center gap-1.5"
+                    >
+                      <input
+                        type="text"
+                        value={stationNameDraft}
+                        onChange={(e) => setStationNameDraft(e.target.value)}
+                        maxLength={28}
+                        aria-label="Outpost name"
+                        className="flex-1 min-w-0 h-8 px-2.5 rounded-md border border-slate-700 bg-[#050A15] font-mono text-xs text-slate-100 focus:outline-none focus:border-amber-400"
+                      />
+                      <button
+                        type="submit"
+                        aria-label="Save station name"
+                        className="h-8 px-2.5 rounded-md bg-amber-400 hover:bg-amber-300 text-[#050811] font-mono text-xs font-semibold flex items-center justify-center cursor-pointer shrink-0"
+                      >
+                        <Check className="w-3.5 h-3.5" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setEditingStationName(false)}
+                        className="h-8 px-2 rounded-md border border-slate-700 text-slate-400 hover:text-slate-200 text-xs cursor-pointer shrink-0"
+                      >
+                        <X className="w-3.5 h-3.5" />
+                      </button>
+                    </form>
+                  ) : (
+                    <div className="flex items-baseline justify-between gap-2">
+                      <span className="font-display text-sm font-semibold text-amber-200 truncate">
+                        {homeBase.stationName}
+                      </span>
+                      {sector.planets[homeBase.planetIndex] && (
+                        <span className="font-mono text-[10px] text-slate-400 truncate shrink-0">
+                          {sector.planets[homeBase.planetIndex].name}
+                        </span>
+                      )}
+                    </div>
+                  )}
+                </div>
+              ) : canHostOutpost ? (
+                confirmingRelocate && homeBase ? (
+                  <div className="space-y-2">
+                    <div className="text-xs text-amber-200 leading-snug">
+                      Relocate{' '}
+                      <span className="font-semibold">{homeBase.stationName}</span>{' '}
+                      from ({homeBase.q}, {homeBase.r}) to {sector.name}?
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          onSetHomeBase(sector.gridX, sector.gridY);
+                          setConfirmingRelocate(false);
+                        }}
+                        className="flex-1 h-8 px-2.5 rounded-md bg-amber-400 hover:bg-amber-300 text-[#050811] font-display text-xs font-semibold cursor-pointer whitespace-nowrap"
+                      >
+                        Confirm Relocate
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setConfirmingRelocate(false)}
+                        className="h-8 px-2.5 rounded-md border border-slate-700 bg-[#0D182D] hover:bg-[#152544] text-xs text-slate-300 cursor-pointer whitespace-nowrap"
+                      >
+                        Cancel
+                      </button>
+                    </div>
+                  </div>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (homeBase) {
+                        setConfirmingRelocate(true);
+                      } else {
+                        onSetHomeBase(sector.gridX, sector.gridY);
+                      }
+                    }}
+                    className="w-full h-9 px-3 rounded-lg border border-amber-500/45 bg-amber-950/25 hover:bg-amber-950/45 text-amber-200 font-display text-xs font-medium flex items-center justify-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap"
+                  >
+                    <Home className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                    Set as Home System
+                  </button>
+                )
+              ) : (
+                <div className="text-[11px] font-mono text-slate-500 flex items-center gap-1.5">
+                  <Home className="w-3.5 h-3.5 text-slate-600 shrink-0" />
+                  No planets — cannot establish Home Outpost
+                </div>
+              )}
+            </div>
+
             {/* Active Waypoint Bar */}
             <div className="px-4 py-3 border-b border-slate-800/80 shrink-0">
               <div className="flex items-center justify-between gap-2">
@@ -1342,7 +1603,9 @@ export const SystemMapModal: React.FC<SystemMapModalProps> = ({
                       <div className="flex items-center gap-2 min-w-0">
                         <span
                           className={`shrink-0 ${
-                            entry.kind === 'PHENOMENON' || entry.kind === 'POI'
+                            entry.kind === 'OUTPOST' ||
+                            entry.kind === 'PHENOMENON' ||
+                            entry.kind === 'POI'
                               ? 'w-2.5 h-2.5 rounded-xs rotate-45'
                               : entry.kind === 'MOON'
                                 ? 'w-2 h-2 rounded-full'

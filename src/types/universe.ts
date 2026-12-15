@@ -51,7 +51,8 @@ export type WaypointTargetKind =
   | 'MOON'
   | 'POI'
   | 'COMET'
-  | 'PHENOMENON';
+  | 'PHENOMENON'
+  | 'OUTPOST';
 
 export type HexDirection = 'N' | 'NE' | 'SE' | 'S' | 'SW' | 'NW';
 
@@ -67,10 +68,145 @@ export type CosmicPhenomenonKind =
   | 'ION_STORM'
   | 'PROTO_PLANETARY_DISK';
 
+export type JoystickSide = 'right' | 'left';
+
 export interface RadarSettings {
   enabled: boolean;
   showBioSignatures: boolean;
   showPhenomena: boolean;
+  showOutpostAndWaypoints: boolean;
+}
+
+export interface HomeBaseConfig {
+  q: number;
+  r: number;
+  planetIndex: number;
+  stationName: string;
+}
+
+export interface OrbitalOutpostData {
+  id: string;
+  sectorKey: string;
+  q: number;
+  r: number;
+  planetId: string;
+  planetIndex: number;
+  stationName: string;
+  orbitRadius: number;
+  orbitSpeed: number;
+  initialAngle: number;
+  dockingRingRadius: number;
+  stationRadius: number;
+}
+
+export interface DockingEvent {
+  id: number;
+  docked: boolean;
+  stationName: string;
+}
+
+export interface SavedOptions {
+  joystickSide: JoystickSide;
+  radar: RadarSettings;
+  muted: boolean;
+  showGridGuides: boolean;
+  showOrbitalPaths: boolean;
+  showEdgeIndicators: boolean;
+}
+
+export interface SavedSectorDelta {
+  q: number;
+  r: number;
+  discovery: DiscoveryState;
+  bookmark?: {
+    label: string;
+    createdAt: number;
+  };
+  sightedSpecies?: BioSpeciesKind[];
+  sightedPhenomena?: CosmicPhenomenonKind[];
+}
+
+export type ShipHullType =
+  | 'VANGUARD_DART'
+  | 'HELIOS_SURVEYOR'
+  | 'AEGIS_CARTOGRAPHER'
+  | 'HEAVY_CRUISER';
+
+export interface ThrusterPort {
+  /** Local X offset aft of ship center in ship-space world units. */
+  x: number;
+  /** Local Y offset lateral from centerline in ship-space world units. */
+  y: number;
+  widthScale: number;
+  lengthScale: number;
+}
+
+export interface ShipSpec {
+  hullType: ShipHullType;
+  modelName: string;
+  roleLabel: string;
+  tagline: string;
+  defaultName: string;
+  accentColor: string;
+  secondaryAccent: string;
+  plumeStyle:
+    | 'CYAN_TWIN'
+    | 'BALANCED_DUAL'
+    | 'HEAVY_TRIPLE'
+    | 'EMERALD_TRIPLE';
+  maneuverMaxSpeed: number;
+  cruiseMaxSpeed: number;
+  maneuverAccel: number;
+  cruiseAccel: number;
+  maneuverTurnSpeed: number;
+  cruiseTurnSpeed: number;
+  maneuverDamping: number;
+  cruiseDamping: number;
+  maneuverCoastDrag: number;
+  cruiseCoastDrag: number;
+  collisionRadius: number;
+  /** Scales corner Minimap Radar dish & long-range sweep radius. */
+  radarRangeMultiplier: number;
+  /** Scales proximity sighting radius for spaceborne life & cosmic phenomena. */
+  sightingRangeMultiplier: number;
+  thrusterPorts: readonly ThrusterPort[];
+  /** Normalized 0..100 ratings for Shipyard comparison bars. */
+  statRatings: {
+    maneuverability: number;
+    cruiseSpeed: number;
+    sensorRange: number;
+  };
+}
+
+export interface OwnedShip {
+  id: string;
+  hullType: ShipHullType;
+  customName: string;
+  /** Cumulative flight distance logged in world units (u). */
+  totalDistanceFlown: number;
+}
+
+export interface HeliosSaveData {
+  saveVersion: number;
+  savedAt: number;
+  galaxyConfig: GalaxyConfig;
+  worldTime: number;
+  currentGridX: number;
+  currentGridY: number;
+  playerShip: {
+    x: number;
+    y: number;
+    vx: number;
+    vy: number;
+    angle: number;
+    cruiseToggled: boolean;
+    isDocked: boolean;
+  };
+  activeShipId: string;
+  hangarShips: OwnedShip[];
+  homeBase: HomeBaseConfig | null;
+  visitedAndScannedSectors: Record<string, SavedSectorDelta>;
+  options: SavedOptions;
 }
 
 export interface Vec2 {
@@ -535,6 +671,12 @@ export interface ShipState {
   orbitSyncPlanetId: string | null;
   /** Active planet name for the subtle ORBIT SYNC HUD indicator. */
   orbitSyncPlanetName: string | null;
+  /** True when smoothly station-keeping / docked inside the Home Outpost's Docking Ring. */
+  isDocked: boolean;
+  /** Station name when docked for the DOCKED HUD badge & Ship OS banner. */
+  dockedStationName: string | null;
+  /** Short cooldown in seconds after undocking to prevent instant re-capture. */
+  dockingCooldown: number;
 }
 
 export interface WarpEvent {
@@ -559,6 +701,7 @@ export interface ExhaustParticle {
   maxLife: number;
   size: number;
   cruise: boolean;
+  tint?: 'CYAN' | 'AMBER' | 'EMERALD';
 }
 
 export interface SimulationInput {
@@ -607,8 +750,16 @@ export interface UniverseState {
   currentGridX: number;
   currentGridY: number;
   ship: ShipState;
+  /** Currently boarded vessel ID within hangarShips. */
+  activeShipId: string;
+  /** Player-owned starter & hangar fleet housed at the Frontier Outpost. */
+  hangarShips: OwnedShip[];
   /** Active user-selected Navigation Waypoint in the current sector (cleared on sector warp). */
   activeWaypoint: NavigationWaypoint | null;
+  /** Designated player Home Base system & Orbital Outpost configuration (null if unassigned). */
+  homeBase: HomeBaseConfig | null;
+  /** Most recent docking / undocking transition event for audio, toast, and auto-save hooks. */
+  lastDockingEvent: DockingEvent | null;
   /** Lazily generated & cached sectors keyed by "x,y" across any integer coordinate. */
   sectors: Record<string, SectorData>;
   /** Sparse discovery map keyed by "x,y"; absent keys are 'UNEXPLORED'. */

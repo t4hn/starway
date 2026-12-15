@@ -1,5 +1,5 @@
 import React, { useEffect, useRef } from 'react';
-import { ChevronUp, Compass, Gauge, LayoutGrid } from 'lucide-react';
+import { Compass, Gauge, LayoutGrid } from 'lucide-react';
 import { JoystickSide } from './AppDrawer';
 
 export interface TouchControlsProps {
@@ -403,7 +403,7 @@ export const TouchControls: React.FC<TouchControlsProps> = ({
         </button>
       </div>
 
-      {/* Minimal Bottom-Center Ship OS App Drawer Trigger Pill (tap or swipe up) */}
+      {/* Minimal Bottom-Center Ship OS App Drawer Trigger (tap or swipe up) */}
       <div className="fixed bottom-[max(1.25rem,env(safe-area-inset-bottom,20px))] left-1/2 -translate-x-1/2 pointer-events-auto">
         <button
           type="button"
@@ -418,10 +418,9 @@ export const TouchControls: React.FC<TouchControlsProps> = ({
             }
           }}
           aria-label="Open Ship OS App Drawer"
-          className="min-h-[44px] px-4 rounded-full border border-slate-700/85 bg-[#091120]/88 hover:bg-[#111D35] hover:border-slate-500/90 active:scale-[0.96] text-slate-200 transition-all duration-150 flex items-center gap-1.5 touch-none focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-sky-400 cursor-pointer"
+          className="min-w-[48px] min-h-[48px] flex items-center justify-center rounded-lg bg-transparent text-slate-200/85 hover:text-white active:scale-90 active:opacity-70 transition-all duration-150 touch-none focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-sky-400 cursor-pointer"
         >
-          <ChevronUp className="w-4 h-4 text-sky-300" />
-          <LayoutGrid className="w-4 h-4 text-slate-300" />
+          <LayoutGrid className="w-5 h-5" />
         </button>
       </div>
     </div>

@@ -4,7 +4,7 @@
  */
 
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { Flame, Volume2, VolumeX, Zap } from 'lucide-react';
+import { Anchor, Flame, Zap } from 'lucide-react';
 import { renderUniverse } from './canvas/renderer';
 import {
   AppDrawer,
@@ -14,21 +14,35 @@ import {
 import { MinimapRadar } from './components/MinimapRadar';
 import { NewGalaxyModal } from './components/NewGalaxyModal';
 import { SectorChartModal } from './components/SectorChartModal';
+import { ShipyardModal } from './components/ShipyardModal';
 import { SystemMapModal } from './components/SystemMapModal';
+import { TitleScreen } from './components/TitleScreen';
 import { TouchControls } from './components/TouchControls';
 import { spaceAudio } from './simulation/audio';
 import {
   advanceWorldTimeOnly,
+  boardHangarShip,
   createUniverseState,
   DEFAULT_SEED,
   getCurrentSector,
   getDiscoveryState,
-  loadUniverseFromStorage,
-  saveUniverseToStorage,
+  renameHangarShip,
+  renameHomeBaseStation,
+  setHomeBaseSystem,
+  undockShip,
   updateSimulation,
 } from './simulation/engine';
+import { getActiveOwnedShip, getShipSpec } from './simulation/ships';
 import { spawnDebugBioNearShip } from './simulation/ecology';
 import { spawnDebugPhenomenaNearShip } from './simulation/phenomena';
+import {
+  createDebouncedAutoSaver,
+  exportSaveJson,
+  importSaveJson,
+  loadFallbackOptions,
+  loadGameFromStorage,
+  saveGameToStorage,
+} from './simulation/storage';
 import {
   detectGalaxyPreset,
   formatBioSpeciesName,
@@ -39,16 +53,12 @@ import {
   GalaxyConfig,
   NavigationWaypoint,
   RadarSettings,
+  SavedOptions,
   UniverseState,
   WarpEvent,
 } from './types/universe';
 
-type GameScreen = 'TITLE_MENU' | 'PLAYING';
-
-const JOYSTICK_SIDE_STORAGE_KEY = 'helios_drift_joystick_side_v1';
-const SHOW_MINIMAP_STORAGE_KEY = 'helios_drift_show_minimap_v1';
-const RADAR_BIO_STORAGE_KEY = 'helios_drift_radar_bio_v1';
-const RADAR_PHENOMENA_STORAGE_KEY = 'helios_drift_radar_phenomena_v1';
+type GameScreen = 'TITLE_MENU' | 'TRANSITIONING' | 'PLAYING';
 
 interface CockpitSnapshot {
   cruiseActive: boolean;
@@ -56,6 +66,8 @@ interface CockpitSnapshot {
   speed: number;
   seed: string;
   orbitSyncPlanetName: string | null;
+  isDocked: boolean;
+  dockedStationName: string | null;
   thermalHeat: number;
   emInterferenceActive: boolean;
   flareShimmerIntensity: number;
@@ -74,55 +86,39 @@ function buildCockpitSnapshot(state: UniverseState): CockpitSnapshot {
     speed: state.ship.speed,
     seed: state.globalSeed,
     orbitSyncPlanetName: state.ship.orbitSyncPlanetName,
+    isDocked: state.ship.isDocked,
+    dockedStationName: state.ship.dockedStationName,
     thermalHeat: state.ship.thermalHeat,
     emInterferenceActive: state.phenomenaState.emInterferenceActive,
     flareShimmerIntensity: state.phenomenaState.flareShimmerIntensity,
   };
 }
 
-function loadSavedJoystickSide(): JoystickSide {
-  try {
-    const val = window.localStorage.getItem(JOYSTICK_SIDE_STORAGE_KEY);
-    if (val === 'left' || val === 'right') return val;
-  } catch {
-    // Ignore storage errors
-  }
-  return 'right';
-}
-
-function loadSavedRadarSettings(): RadarSettings {
-  let enabled = true;
-  let showBioSignatures = true;
-  let showPhenomena = true;
-  try {
-    const enabledVal = window.localStorage.getItem(SHOW_MINIMAP_STORAGE_KEY);
-    if (enabledVal === 'false') enabled = false;
-    else if (enabledVal === 'true') enabled = true;
-
-    const bioVal = window.localStorage.getItem(RADAR_BIO_STORAGE_KEY);
-    if (bioVal === 'false') showBioSignatures = false;
-    else if (bioVal === 'true') showBioSignatures = true;
-
-    const phenVal = window.localStorage.getItem(RADAR_PHENOMENA_STORAGE_KEY);
-    if (phenVal === 'false') showPhenomena = false;
-    else if (phenVal === 'true') showPhenomena = true;
-  } catch {
-    // Ignore storage errors
-  }
-  return { enabled, showBioSignatures, showPhenomena };
-}
-
 export default function App() {
-  // Initialize universe state once (restoring from localStorage if available)
+  // Initialize universe state & options once via versioned persistence module
   const initialLoadedRef = useRef<{
     state: UniverseState;
+    options: SavedOptions;
     hasSave: boolean;
+    savedAt: number | null;
   } | null>(null);
   if (initialLoadedRef.current === null) {
-    const saved = loadUniverseFromStorage();
-    initialLoadedRef.current = saved
-      ? { state: saved, hasSave: true }
-      : { state: createUniverseState(DEFAULT_SEED), hasSave: false };
+    const loaded = loadGameFromStorage();
+    if (loaded) {
+      initialLoadedRef.current = {
+        state: loaded.state,
+        options: loaded.options,
+        hasSave: true,
+        savedAt: loaded.savedAt,
+      };
+    } else {
+      initialLoadedRef.current = {
+        state: createUniverseState(DEFAULT_SEED),
+        options: loadFallbackOptions(),
+        hasSave: false,
+        savedAt: null,
+      };
+    }
   }
 
   const universeRef = useRef<UniverseState>(initialLoadedRef.current.state);
@@ -147,19 +143,34 @@ export default function App() {
   const [hasSavedProgress, setHasSavedProgress] = useState<boolean>(
     initialLoadedRef.current.hasSave,
   );
+  const [lastSavedAt, setLastSavedAt] = useState<number | null>(
+    initialLoadedRef.current.savedAt,
+  );
   const [drawerOpen, setDrawerOpen] = useState<boolean>(false);
+  const [shipyardOpen, setShipyardOpen] = useState<boolean>(false);
   const [mapOpen, setMapOpen] = useState<boolean>(false);
   const [systemMapOpen, setSystemMapOpen] = useState<boolean>(false);
   const [galaxyModalOpen, setGalaxyModalOpen] = useState<boolean>(false);
   const [joystickSide, setJoystickSide] = useState<JoystickSide>(
-    loadSavedJoystickSide,
+    initialLoadedRef.current.options.joystickSide,
   );
   const [radarSettings, setRadarSettings] = useState<RadarSettings>(
-    loadSavedRadarSettings,
+    initialLoadedRef.current.options.radar,
+  );
+  const [showGridGuides, setShowGridGuides] = useState<boolean>(
+    initialLoadedRef.current.options.showGridGuides,
+  );
+  const [showOrbitalPaths, setShowOrbitalPaths] = useState<boolean>(
+    initialLoadedRef.current.options.showOrbitalPaths,
+  );
+  const [showEdgeIndicators, setShowEdgeIndicators] = useState<boolean>(
+    initialLoadedRef.current.options.showEdgeIndicators,
   );
   const [activeWaypoint, setActiveWaypoint] =
     useState<NavigationWaypoint | null>(universeRef.current.activeWaypoint);
-  const [muted, setMuted] = useState<boolean>(false);
+  const [muted, setMuted] = useState<boolean>(
+    initialLoadedRef.current.options.muted,
+  );
   const [cockpit, setCockpit] = useState<CockpitSnapshot>(() =>
     buildCockpitSnapshot(universeRef.current),
   );
@@ -169,10 +180,42 @@ export default function App() {
   const [toast, setToast] = useState<ToastMessage | null>(null);
   const [toastVisible, setToastVisible] = useState<boolean>(false);
 
+  const optionsRef = useRef<SavedOptions>(initialLoadedRef.current.options);
+  optionsRef.current = {
+    joystickSide,
+    radar: radarSettings,
+    muted,
+    showGridGuides,
+    showOrbitalPaths,
+    showEdgeIndicators,
+  };
+
+  const autoSaverRef = useRef<ReturnType<typeof createDebouncedAutoSaver> | null>(
+    null,
+  );
+  if (autoSaverRef.current === null) {
+    autoSaverRef.current = createDebouncedAutoSaver((savedAt) => {
+      setLastSavedAt(savedAt);
+      setHasSavedProgress(true);
+    }, 350);
+  }
+
+  // Sync restored audio mute setting on mount
+  useEffect(() => {
+    spaceAudio.setMuted(initialLoadedRef.current?.options.muted ?? false);
+  }, []);
+
   const screenRef = useRef<GameScreen>(screen);
   screenRef.current = screen;
+  const titleTransitionRef = useRef<{
+    active: boolean;
+    startMs: number;
+    durationMs: number;
+  }>({ active: false, startMs: 0, durationMs: 650 });
   const drawerOpenRef = useRef<boolean>(drawerOpen);
   drawerOpenRef.current = drawerOpen;
+  const shipyardOpenRef = useRef<boolean>(shipyardOpen);
+  shipyardOpenRef.current = shipyardOpen;
   const mapOpenRef = useRef<boolean>(mapOpen);
   mapOpenRef.current = mapOpen;
   const systemMapOpenRef = useRef<boolean>(systemMapOpen);
@@ -181,6 +224,9 @@ export default function App() {
   galaxyModalOpenRef.current = galaxyModalOpen;
   const lastHandledEventIdRef = useRef<number>(
     universeRef.current.lastWarpEvent?.id ?? 0,
+  );
+  const lastHandledDockingEventIdRef = useRef<number>(
+    universeRef.current.lastDockingEvent?.id ?? 0,
   );
   const lastHandledBioSightingIdRef = useRef<number>(
     universeRef.current.lastBioSightingEvent?.id ?? 0,
@@ -194,6 +240,16 @@ export default function App() {
   const lastBioPulseRef = useRef<number>(universeRef.current.bioPulseCounter);
   const lastEmPulseRef = useRef<number>(universeRef.current.emPulseCounter);
   const toastTimerRef = useRef<number | null>(null);
+
+  const scheduleAutoSave = useCallback(
+    (stateOverride?: UniverseState, optionsOverride?: SavedOptions) => {
+      autoSaverRef.current?.schedule(
+        () => stateOverride ?? universeRef.current,
+        () => optionsOverride ?? optionsRef.current,
+      );
+    },
+    [],
+  );
 
   const getLiveState = useCallback(() => universeRef.current, []);
 
@@ -229,60 +285,130 @@ export default function App() {
     [showToast],
   );
 
-  const handleLaunchGame = useCallback(() => {
-    spaceAudio.playLaunch();
-    setScreen('PLAYING');
-    setCockpit(buildCockpitSnapshot(universeRef.current));
+  const beginFlightTransition = useCallback(() => {
+    const prefersReducedMotion =
+      typeof window !== 'undefined' &&
+      window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+    if (prefersReducedMotion) {
+      titleTransitionRef.current = { active: false, startMs: 0, durationMs: 0 };
+      screenRef.current = 'PLAYING';
+      setScreen('PLAYING');
+      return;
+    }
+    titleTransitionRef.current = {
+      active: true,
+      startMs: performance.now(),
+      durationMs: 650,
+    };
+    screenRef.current = 'TRANSITIONING';
+    setScreen('TRANSITIONING');
   }, []);
+
+  const handleLaunchGame = useCallback(() => {
+    if (screenRef.current !== 'TITLE_MENU') return;
+    spaceAudio.playLaunch();
+    setCockpit(buildCockpitSnapshot(universeRef.current));
+    beginFlightTransition();
+  }, [beginFlightTransition]);
 
   const handleToggleMute = useCallback(() => {
     setMuted((prev) => {
       const next = !prev;
       spaceAudio.setMuted(next);
       if (!next) spaceAudio.playUiTick();
+      const nextOpts: SavedOptions = { ...optionsRef.current, muted: next };
+      optionsRef.current = nextOpts;
+      scheduleAutoSave(universeRef.current, nextOpts);
       return next;
     });
-  }, []);
+  }, [scheduleAutoSave]);
 
   const handleToggleMinimap = useCallback(() => {
     spaceAudio.playUiTick();
     setRadarSettings((prev) => {
-      const enabled = !prev.enabled;
-      try {
-        window.localStorage.setItem(SHOW_MINIMAP_STORAGE_KEY, String(enabled));
-      } catch {
-        // Ignore storage errors
-      }
-      return { ...prev, enabled };
+      const nextRadar: RadarSettings = { ...prev, enabled: !prev.enabled };
+      const nextOpts: SavedOptions = {
+        ...optionsRef.current,
+        radar: nextRadar,
+      };
+      optionsRef.current = nextOpts;
+      scheduleAutoSave(universeRef.current, nextOpts);
+      return nextRadar;
     });
-  }, []);
+  }, [scheduleAutoSave]);
 
-  const handleToggleRadarFilter = useCallback((key: RadarFilterKey) => {
+  const handleToggleRadarFilter = useCallback(
+    (key: RadarFilterKey) => {
+      spaceAudio.playUiTick();
+      setRadarSettings((prev) => {
+        const nextRadar: RadarSettings = { ...prev, [key]: !prev[key] };
+        const nextOpts: SavedOptions = {
+          ...optionsRef.current,
+          radar: nextRadar,
+        };
+        optionsRef.current = nextOpts;
+        scheduleAutoSave(universeRef.current, nextOpts);
+        return nextRadar;
+      });
+    },
+    [scheduleAutoSave],
+  );
+
+  const handleToggleGridGuides = useCallback(() => {
     spaceAudio.playUiTick();
-    setRadarSettings((prev) => {
-      const nextVal = !prev[key];
-      const storageKey =
-        key === 'showBioSignatures'
-          ? RADAR_BIO_STORAGE_KEY
-          : RADAR_PHENOMENA_STORAGE_KEY;
-      try {
-        window.localStorage.setItem(storageKey, String(nextVal));
-      } catch {
-        // Ignore storage errors
-      }
-      return { ...prev, [key]: nextVal };
+    setShowGridGuides((prev) => {
+      const next = !prev;
+      const nextOpts: SavedOptions = {
+        ...optionsRef.current,
+        showGridGuides: next,
+      };
+      optionsRef.current = nextOpts;
+      scheduleAutoSave(universeRef.current, nextOpts);
+      return next;
     });
-  }, []);
+  }, [scheduleAutoSave]);
 
-  const handleChangeJoystickSide = useCallback((side: JoystickSide) => {
+  const handleToggleOrbitalPaths = useCallback(() => {
     spaceAudio.playUiTick();
-    setJoystickSide(side);
-    try {
-      window.localStorage.setItem(JOYSTICK_SIDE_STORAGE_KEY, side);
-    } catch {
-      // Ignore storage errors
-    }
-  }, []);
+    setShowOrbitalPaths((prev) => {
+      const next = !prev;
+      const nextOpts: SavedOptions = {
+        ...optionsRef.current,
+        showOrbitalPaths: next,
+      };
+      optionsRef.current = nextOpts;
+      scheduleAutoSave(universeRef.current, nextOpts);
+      return next;
+    });
+  }, [scheduleAutoSave]);
+
+  const handleToggleEdgeIndicators = useCallback(() => {
+    spaceAudio.playUiTick();
+    setShowEdgeIndicators((prev) => {
+      const next = !prev;
+      const nextOpts: SavedOptions = {
+        ...optionsRef.current,
+        showEdgeIndicators: next,
+      };
+      optionsRef.current = nextOpts;
+      scheduleAutoSave(universeRef.current, nextOpts);
+      return next;
+    });
+  }, [scheduleAutoSave]);
+
+  const handleChangeJoystickSide = useCallback(
+    (side: JoystickSide) => {
+      spaceAudio.playUiTick();
+      setJoystickSide(side);
+      const nextOpts: SavedOptions = {
+        ...optionsRef.current,
+        joystickSide: side,
+      };
+      optionsRef.current = nextOpts;
+      scheduleAutoSave(universeRef.current, nextOpts);
+    },
+    [scheduleAutoSave],
+  );
 
   const handleSetWaypoint = useCallback((wp: NavigationWaypoint | null) => {
     spaceAudio.playUiTick();
@@ -295,44 +421,272 @@ export default function App() {
     setOverlaySnapshot(updated);
   }, []);
 
-  const handleToggleBookmark = useCallback((gridX: number, gridY: number) => {
-    const current = universeRef.current;
-    const disc = getDiscoveryState(current.discovery, gridX, gridY);
-    if (disc !== 'VISITED' && disc !== 'SCANNED') return;
+  const handleSetHomeBase = useCallback(
+    (gridX: number, gridY: number, stationName?: string) => {
+      const prev = universeRef.current;
+      const updated = setHomeBaseSystem(prev, gridX, gridY, stationName);
+      if (updated === prev || !updated.homeBase) return;
 
-    const key = sectorKey(gridX, gridY);
-    const nextBookmarks = { ...current.bookmarks };
-    if (nextBookmarks[key]) {
-      delete nextBookmarks[key];
-    } else {
-      const sector = current.sectors[key];
-      let label = `Sector (${gridX}, ${gridY})`;
-      if (disc === 'VISITED' && sector) {
-        label = sector.name;
-      } else if (sector) {
-        if (sector.kind === 'EXOTIC_SYSTEM') label = 'Exotic Signature';
-        else if (sector.stars.length > 0) label = 'Stellar Signature';
-        else if (sector.nebula.isNebula) label = 'Nebula Cloud';
-        else label = 'Deep Space';
-      }
-      nextBookmarks[key] = {
-        sectorKey: key,
-        gridX,
-        gridY,
-        label,
-        createdAt: Date.now(),
-      };
-    }
+      spaceAudio.playUiTick();
+      universeRef.current = updated;
+      setActiveWaypoint(updated.activeWaypoint);
+      setOverlaySnapshot(updated);
+      setCockpit(buildCockpitSnapshot(updated));
+      scheduleAutoSave(updated);
 
-    spaceAudio.playUiTick();
-    const updated: UniverseState = {
-      ...current,
-      bookmarks: nextBookmarks,
-    };
+      const targetSector = updated.sectors[sectorKey(gridX, gridY)];
+      const hostPlanet = targetSector?.planets[updated.homeBase.planetIndex];
+      showToast(
+        {
+          title: `HOME BASE · ${updated.homeBase.stationName.toUpperCase()}`,
+          subtitle: hostPlanet
+            ? `Outpost deployed in orbit around ${hostPlanet.name}`
+            : `Outpost deployed in Sector (${gridX}, ${gridY})`,
+          tone: 'info',
+        },
+        3000,
+      );
+    },
+    [scheduleAutoSave, showToast],
+  );
+
+  const handleRenameHomeBase = useCallback(
+    (stationName: string) => {
+      const prev = universeRef.current;
+      const updated = renameHomeBaseStation(prev, stationName);
+      if (updated === prev || !updated.homeBase) return;
+
+      spaceAudio.playUiTick();
+      universeRef.current = updated;
+      setActiveWaypoint(updated.activeWaypoint);
+      setOverlaySnapshot(updated);
+      setCockpit(buildCockpitSnapshot(updated));
+      scheduleAutoSave(updated);
+    },
+    [scheduleAutoSave],
+  );
+
+  const handleUndock = useCallback(() => {
+    const prev = universeRef.current;
+    if (!prev.ship.isDocked) return;
+    const stationName = prev.ship.dockedStationName ?? 'Frontier Outpost';
+    const updated = undockShip(prev);
     universeRef.current = updated;
+    if (updated.lastDockingEvent) {
+      lastHandledDockingEventIdRef.current = updated.lastDockingEvent.id;
+    }
+    spaceAudio.playDocking(false);
     setOverlaySnapshot(updated);
-    saveUniverseToStorage(updated);
+    setCockpit(buildCockpitSnapshot(updated));
+    setDrawerOpen(false);
+    setShipyardOpen(false);
+    scheduleAutoSave(updated);
+    showToast(
+      {
+        title: `UNDOCKED · ${stationName.toUpperCase()}`,
+        subtitle: 'Free-flight thrusters online',
+        tone: 'neutral',
+      },
+      2100,
+    );
+  }, [scheduleAutoSave, showToast]);
+
+  const handleOpenShipyardFromDrawer = useCallback(() => {
+    spaceAudio.playUiTick();
+    setDrawerOpen(false);
+    setMapOpen(false);
+    setSystemMapOpen(false);
+    setOverlaySnapshot(universeRef.current);
+    setShipyardOpen(true);
   }, []);
+
+  const handleBoardShip = useCallback(
+    (shipId: string) => {
+      const prev = universeRef.current;
+      const updated = boardHangarShip(prev, shipId);
+      if (updated === prev) return;
+
+      spaceAudio.playDocking(true);
+      universeRef.current = updated;
+      setOverlaySnapshot(updated);
+      setCockpit(buildCockpitSnapshot(updated));
+      scheduleAutoSave(updated);
+
+      const boarded = getActiveOwnedShip(
+        updated.hangarShips,
+        updated.activeShipId,
+      );
+      const spec = getShipSpec(boarded.hullType);
+      showToast(
+        {
+          title: `BOARDED · ${boarded.customName.toUpperCase()}`,
+          subtitle: `${spec.modelName} · ${spec.roleLabel}`,
+          tone: 'info',
+        },
+        2400,
+      );
+    },
+    [scheduleAutoSave, showToast],
+  );
+
+  const handleRenameShip = useCallback(
+    (shipId: string, newName: string) => {
+      const prev = universeRef.current;
+      const updated = renameHangarShip(prev, shipId, newName);
+      if (updated === prev) return;
+
+      spaceAudio.playUiTick();
+      universeRef.current = updated;
+      setOverlaySnapshot(updated);
+      scheduleAutoSave(updated);
+    },
+    [scheduleAutoSave],
+  );
+
+  const handleExportSave = useCallback(() => {
+    spaceAudio.playUiTick();
+    const json = exportSaveJson(universeRef.current, optionsRef.current);
+    const seedSlug = universeRef.current.globalSeed
+      .toLowerCase()
+      .replace(/[^a-z0-9-_]+/g, '-');
+    const filename = seedSlug
+      ? `in-voids-wake-save-${seedSlug}.json`
+      : 'in-voids-wake-save.json';
+    try {
+      const blob = new Blob([json], { type: 'application/json' });
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = filename;
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+      showToast(
+        {
+          title: 'SAVE EXPORTED',
+          subtitle: filename,
+          tone: 'info',
+        },
+        2400,
+      );
+    } catch {
+      showToast(
+        {
+          title: 'EXPORT FAILED',
+          subtitle: 'Browser blocked JSON file download',
+          tone: 'warning',
+        },
+        2400,
+      );
+    }
+  }, [showToast]);
+
+  const handleImportSave = useCallback(
+    (jsonText: string): { ok: boolean; error?: string } => {
+      const imported = importSaveJson(jsonText);
+      if (!imported.ok) {
+        return { ok: false, error: imported.error };
+      }
+
+      const { state: nextState, options: nextOptions } = imported.data;
+      universeRef.current = nextState;
+      optionsRef.current = nextOptions;
+      lastHandledEventIdRef.current = nextState.lastWarpEvent?.id ?? 0;
+      lastHandledDockingEventIdRef.current =
+        nextState.lastDockingEvent?.id ?? 0;
+      lastHandledBioSightingIdRef.current =
+        nextState.lastBioSightingEvent?.id ?? 0;
+      lastHandledPhenomenonSightingIdRef.current =
+        nextState.lastPhenomenonSightingEvent?.id ?? 0;
+      lastAsteroidBumpRef.current = nextState.asteroidBumpCounter;
+      lastBioPulseRef.current = nextState.bioPulseCounter;
+      lastEmPulseRef.current = nextState.emPulseCounter;
+      inputRef.current.cruiseToggleQueued = false;
+
+      spaceAudio.setMuted(nextOptions.muted);
+      spaceAudio.playLaunch();
+      setJoystickSide(nextOptions.joystickSide);
+      setRadarSettings(nextOptions.radar);
+      setShowGridGuides(nextOptions.showGridGuides);
+      setShowOrbitalPaths(nextOptions.showOrbitalPaths);
+      setShowEdgeIndicators(nextOptions.showEdgeIndicators);
+      setMuted(nextOptions.muted);
+      setActiveWaypoint(nextState.activeWaypoint);
+      setCockpit(buildCockpitSnapshot(nextState));
+      setOverlaySnapshot(nextState);
+      const savedAt = saveGameToStorage(nextState, nextOptions);
+      setLastSavedAt(savedAt ?? Date.now());
+      setHasSavedProgress(true);
+      setMapOpen(false);
+      setSystemMapOpen(false);
+      setShipyardOpen(false);
+
+      showToast(
+        {
+          title: `SAVE IMPORTED · ${nextState.globalSeed}`,
+          subtitle: `Restored at Sector (${nextState.currentGridX}, ${nextState.currentGridY})`,
+          tone: 'info',
+        },
+        2800,
+      );
+      return { ok: true };
+    },
+    [showToast],
+  );
+
+  const handleImportSaveFromTitle = useCallback(
+    (jsonText: string): { ok: boolean; error?: string } => {
+      const res = handleImportSave(jsonText);
+      if (res.ok && screenRef.current === 'TITLE_MENU') {
+        beginFlightTransition();
+      }
+      return res;
+    },
+    [handleImportSave, beginFlightTransition],
+  );
+
+  const handleToggleBookmark = useCallback(
+    (gridX: number, gridY: number) => {
+      const current = universeRef.current;
+      const disc = getDiscoveryState(current.discovery, gridX, gridY);
+      if (disc !== 'VISITED' && disc !== 'SCANNED') return;
+
+      const key = sectorKey(gridX, gridY);
+      const nextBookmarks = { ...current.bookmarks };
+      if (nextBookmarks[key]) {
+        delete nextBookmarks[key];
+      } else {
+        const sector = current.sectors[key];
+        let label = `Sector (${gridX}, ${gridY})`;
+        if (disc === 'VISITED' && sector) {
+          label = sector.name;
+        } else if (sector) {
+          if (sector.kind === 'EXOTIC_SYSTEM') label = 'Exotic Signature';
+          else if (sector.stars.length > 0) label = 'Stellar Signature';
+          else if (sector.nebula.isNebula) label = 'Nebula Cloud';
+          else label = 'Deep Space';
+        }
+        nextBookmarks[key] = {
+          sectorKey: key,
+          gridX,
+          gridY,
+          label,
+          createdAt: Date.now(),
+        };
+      }
+
+      spaceAudio.playUiTick();
+      const updated: UniverseState = {
+        ...current,
+        bookmarks: nextBookmarks,
+      };
+      universeRef.current = updated;
+      setOverlaySnapshot(updated);
+      scheduleAutoSave(updated);
+    },
+    [scheduleAutoSave],
+  );
 
   const handleToggleCruise = useCallback(() => {
     inputRef.current.cruiseToggleQueued = true;
@@ -354,6 +708,7 @@ export default function App() {
   const handleToggleMap = useCallback(() => {
     spaceAudio.playUiTick();
     setDrawerOpen(false);
+    setShipyardOpen(false);
     setSystemMapOpen(false);
     setMapOpen((prev) => {
       const next = !prev;
@@ -367,6 +722,7 @@ export default function App() {
   const handleOpenStarChartFromDrawer = useCallback(() => {
     spaceAudio.playUiTick();
     setDrawerOpen(false);
+    setShipyardOpen(false);
     setSystemMapOpen(false);
     setOverlaySnapshot(universeRef.current);
     setMapOpen(true);
@@ -375,6 +731,7 @@ export default function App() {
   const handleOpenSystemMapFromDrawer = useCallback(() => {
     spaceAudio.playUiTick();
     setDrawerOpen(false);
+    setShipyardOpen(false);
     setMapOpen(false);
     setOverlaySnapshot(universeRef.current);
     setSystemMapOpen(true);
@@ -383,6 +740,7 @@ export default function App() {
   const handleOpenSystemMapFromRadar = useCallback(() => {
     spaceAudio.playUiTick();
     setDrawerOpen(false);
+    setShipyardOpen(false);
     setMapOpen(false);
     setOverlaySnapshot(universeRef.current);
     setSystemMapOpen(true);
@@ -413,23 +771,32 @@ export default function App() {
       const fresh = createUniverseState(config);
       universeRef.current = fresh;
       lastHandledEventIdRef.current = 0;
+      lastHandledDockingEventIdRef.current = 0;
       lastHandledBioSightingIdRef.current = 0;
       lastHandledPhenomenonSightingIdRef.current = 0;
       lastAsteroidBumpRef.current = 0;
       lastBioPulseRef.current = 0;
       lastEmPulseRef.current = 0;
       inputRef.current.cruiseToggleQueued = false;
-      saveUniverseToStorage(fresh);
+      const savedAt = saveGameToStorage(fresh, optionsRef.current);
+      setLastSavedAt(savedAt);
       setHasSavedProgress(false);
       setActiveWaypoint(null);
       setCockpit(buildCockpitSnapshot(fresh));
       setOverlaySnapshot(fresh);
       setGalaxyModalOpen(false);
       setDrawerOpen(false);
+      setShipyardOpen(false);
       if (launchIntoFlight) {
         setMapOpen(false);
         setSystemMapOpen(false);
-        setScreen('PLAYING');
+        if (screenRef.current === 'TITLE_MENU') {
+          beginFlightTransition();
+        } else {
+          titleTransitionRef.current = { active: false, startMs: 0, durationMs: 0 };
+          screenRef.current = 'PLAYING';
+          setScreen('PLAYING');
+        }
         const preset = detectGalaxyPreset(fresh.galaxyConfig);
         showToast(
           {
@@ -443,7 +810,7 @@ export default function App() {
         setToastVisible(false);
       }
     },
-    [showToast],
+    [showToast, beginFlightTransition],
   );
 
   const applyNewUniverseSeed = useCallback(
@@ -601,16 +968,23 @@ export default function App() {
     };
   }, []);
 
-  // Save state cleanly on tab hide
+  // Flush debounced auto-save cleanly on tab hide / pagehide / unmount
   useEffect(() => {
+    const flushSave = () => {
+      autoSaverRef.current?.flushNow(universeRef.current, optionsRef.current);
+    };
     const handleVisibility = () => {
       if (document.visibilityState === 'hidden') {
-        saveUniverseToStorage(universeRef.current);
+        flushSave();
       }
     };
     document.addEventListener('visibilitychange', handleVisibility);
-    return () =>
+    window.addEventListener('pagehide', flushSave);
+    return () => {
       document.removeEventListener('visibilitychange', handleVisibility);
+      window.removeEventListener('pagehide', flushSave);
+      autoSaverRef.current?.cancel();
+    };
   }, []);
 
   // Isolated 60fps simulation & canvas render loop
@@ -625,11 +999,32 @@ export default function App() {
       lastTimestamp = now;
       const dt = Math.min(Math.max(rawDt, 0), 0.05);
 
+      const currentScreen = screenRef.current;
+      let titleShowcaseBlend = 0;
+      if (currentScreen === 'TITLE_MENU') {
+        titleShowcaseBlend = 1;
+      } else if (currentScreen === 'TRANSITIONING') {
+        const tr = titleTransitionRef.current;
+        const rawProgress =
+          tr.durationMs > 0
+            ? Math.min(1, Math.max(0, (now - tr.startMs) / tr.durationMs))
+            : 1;
+        const eased = 1 - Math.pow(1 - rawProgress, 3);
+        titleShowcaseBlend = 1 - eased;
+        if (rawProgress >= 1) {
+          tr.active = false;
+          screenRef.current = 'PLAYING';
+          titleShowcaseBlend = 0;
+          setScreen('PLAYING');
+        }
+      }
+
       const isPlaying = screenRef.current === 'PLAYING';
       const systemMapActive = systemMapOpenRef.current;
       const overlayActive =
         mapOpenRef.current ||
         drawerOpenRef.current ||
+        shipyardOpenRef.current ||
         systemMapActive ||
         galaxyModalOpenRef.current;
       const controlsActive = isPlaying && !overlayActive;
@@ -648,11 +1043,12 @@ export default function App() {
       }
 
       let nextState: UniverseState;
-      if (isPlaying && systemMapActive) {
-        // Keep planetary & lunar orbits alive on the System Map while holding ship flight steady
+      if (!isPlaying || systemMapActive) {
+        // Keep planetary & lunar orbits alive during Title Showcase, Glide Transition, and System Map
+        // while keeping the player's ship parked safely at its saved coordinates
         nextState = advanceWorldTimeOnly(universeRef.current, dt);
       } else {
-        const effectiveDt = isPlaying && overlayActive ? 0 : dt;
+        const effectiveDt = overlayActive ? 0 : dt;
         nextState = updateSimulation(universeRef.current, effectiveDt, {
           moveX,
           moveY,
@@ -688,7 +1084,7 @@ export default function App() {
       ) {
         lastHandledPhenomenonSightingIdRef.current = phenEvt.id;
         spaceAudio.playPhenomenonSighting();
-        saveUniverseToStorage(nextState);
+        scheduleAutoSave(nextState);
         showToast(
           {
             title: `PHENOMENON SIGHTED · ${formatPhenomenonKindName(phenEvt.kind).toUpperCase()}`,
@@ -704,7 +1100,7 @@ export default function App() {
       if (bioEvt && bioEvt.id !== lastHandledBioSightingIdRef.current) {
         lastHandledBioSightingIdRef.current = bioEvt.id;
         spaceAudio.playBioSighting();
-        saveUniverseToStorage(nextState);
+        scheduleAutoSave(nextState);
         showToast(
           {
             title: `LIFEFORM SIGHTED · ${formatBioSpeciesName(bioEvt.species).toUpperCase()}`,
@@ -712,6 +1108,30 @@ export default function App() {
             tone: 'info',
           },
           2900,
+        );
+      }
+
+      // Handle Frontier Outpost docking / undocking state transitions
+      const dockEvt = nextState.lastDockingEvent;
+      if (dockEvt && dockEvt.id !== lastHandledDockingEventIdRef.current) {
+        lastHandledDockingEventIdRef.current = dockEvt.id;
+        spaceAudio.playDocking(dockEvt.docked);
+        scheduleAutoSave(nextState);
+        setCockpit(buildCockpitSnapshot(nextState));
+        setOverlaySnapshot(nextState);
+        showToast(
+          dockEvt.docked
+            ? {
+                title: `DOCKED · ${dockEvt.stationName.toUpperCase()}`,
+                subtitle: 'Station-keeping engaged · Open Ship OS for Shipyard',
+                tone: 'info',
+              }
+            : {
+                title: `UNDOCKED · ${dockEvt.stationName.toUpperCase()}`,
+                subtitle: 'Free-flight thrusters online',
+                tone: 'neutral',
+              },
+          2300,
         );
       }
 
@@ -724,7 +1144,7 @@ export default function App() {
         } else {
           spaceAudio.playSectorWarp(evt.newlyDiscovered);
           setActiveWaypoint(null);
-          saveUniverseToStorage(nextState);
+          scheduleAutoSave(nextState);
         }
         showWarpToast(evt);
         setCockpit(buildCockpitSnapshot(nextState));
@@ -737,13 +1157,17 @@ export default function App() {
         if (ctx) {
           const { width, height } = viewportSizeRef.current;
           renderUniverse(ctx, nextState, width, height, {
-            titleScreenMode: !isPlaying,
+            titleScreenMode: titleShowcaseBlend >= 0.995,
+            titleShowcaseBlend,
             topHudHeight: 10,
+            showGridGuides: optionsRef.current.showGridGuides,
+            showOrbitalPaths: optionsRef.current.showOrbitalPaths,
+            showEdgeIndicators: optionsRef.current.showEdgeIndicators,
           });
         }
       }
 
-      // Throttled HUD snapshot (~15Hz) + periodic save (~5s)
+      // Throttled HUD snapshot (~15Hz) + debounced periodic flight auto-save (~10s)
       cockpitTimer += dt;
       if (isPlaying && !overlayActive && cockpitTimer >= 0.066) {
         cockpitTimer = 0;
@@ -751,9 +1175,9 @@ export default function App() {
       }
 
       saveTimer += dt;
-      if (isPlaying && saveTimer >= 5) {
+      if (isPlaying && saveTimer >= 10) {
         saveTimer = 0;
-        saveUniverseToStorage(nextState);
+        scheduleAutoSave(nextState);
       }
 
       rafId = window.requestAnimationFrame(tick);
@@ -766,7 +1190,13 @@ export default function App() {
         window.clearTimeout(toastTimerRef.current);
       }
     };
-  }, [showToast, showWarpToast]);
+  }, [scheduleAutoSave, showToast, showWarpToast]);
+
+  const titleActiveShip = getActiveOwnedShip(
+    overlaySnapshot.hangarShips,
+    overlaySnapshot.activeShipId,
+  );
+  const titleActiveShipSpec = getShipSpec(titleActiveShip.hullType);
 
   return (
     <div
@@ -780,108 +1210,37 @@ export default function App() {
         aria-label="2D procedural space exploration viewport"
       />
 
-      {/* Full-Viewport Game Title Screen */}
-      {screen === 'TITLE_MENU' && (
-        <div className="fixed inset-0 z-30 flex flex-col justify-between p-6 sm:p-10 bg-gradient-to-t from-[#050811]/92 via-[#050811]/35 to-[#050811]/72">
-          <div className="flex items-center justify-between gap-4">
-            <div className="font-mono text-xs text-slate-400 tracking-wider tabular-nums">
-              SEED {cockpit.seed} · INFINITE GALAXY
-            </div>
-            <button
-              type="button"
-              onClick={handleToggleMute}
-              aria-label={muted ? 'Unmute audio' : 'Mute audio'}
-              className="w-10 h-10 rounded-lg border border-slate-800 bg-[#08101E]/90 hover:bg-[#101C33] text-slate-300 flex items-center justify-center transition-colors cursor-pointer"
-            >
-              {muted ? (
-                <VolumeX className="w-4 h-4" />
-              ) : (
-                <Volume2 className="w-4 h-4" />
-              )}
-            </button>
-          </div>
-
-          <div className="max-w-xl my-auto">
-            <div className="flex items-center gap-3.5 mb-5">
-              <svg
-                viewBox="0 0 48 48"
-                className="w-11 h-11 text-sky-400 shrink-0"
-                fill="none"
-                aria-hidden="true"
-              >
-                <circle
-                  cx="24"
-                  cy="24"
-                  r="20"
-                  stroke="currentColor"
-                  strokeOpacity="0.35"
-                  strokeWidth="1.4"
-                  strokeDasharray="3 4"
-                />
-                <circle
-                  cx="24"
-                  cy="24"
-                  r="12"
-                  stroke="currentColor"
-                  strokeOpacity="0.65"
-                  strokeWidth="1.4"
-                />
-                <path
-                  d="M24 10L31 31L24 26.5L17 31L24 10Z"
-                  fill="#E2E8F0"
-                  stroke="#050811"
-                  strokeWidth="1.2"
-                />
-                <circle cx="36" cy="14" r="2.2" fill="#FCD34D" />
-              </svg>
-              <div className="h-px flex-1 max-w-[120px] bg-slate-700/80" />
-            </div>
-
-            <h1 className="font-display text-4xl sm:text-6xl font-bold tracking-tight text-slate-50 leading-[1.04]">
-              Helios Drift
-            </h1>
-            <p className="mt-3 text-sm sm:text-base text-slate-300/90 max-w-md leading-relaxed">
-              Navigate an unbounded procedural galactic expanse. Chart spiral
-              arms, nebula clouds, orbital worlds, and rare exotic remnants
-              across seamless sector borders.
-            </p>
-
-            <div className="mt-7 flex flex-wrap items-center gap-3">
-              <button
-                type="button"
-                onClick={handleLaunchGame}
-                className="h-12 px-7 rounded-lg bg-sky-400 hover:bg-sky-300 active:scale-[0.98] text-[#040914] font-display text-base font-semibold tracking-wide transition-all cursor-pointer whitespace-nowrap"
-              >
-                {hasSavedProgress ? 'Resume Exploration' : 'Launch Explorer'}
-              </button>
-              <button
-                type="button"
-                onClick={handleOpenNewGalaxyModal}
-                className="h-12 px-5 rounded-lg border border-slate-700/90 bg-[#08101E]/90 hover:bg-[#111D35] text-slate-200 font-display text-sm font-medium transition-colors cursor-pointer whitespace-nowrap"
-              >
-                New Seed
-              </button>
-            </div>
-          </div>
-
-          <div className="font-mono text-[11px] sm:text-xs text-slate-400 tracking-wide">
-            {joystickSide === 'right' ? 'Right Thumb' : 'Left Thumb'} / WASD
-            Move · Shift or C Cruise · Bottom Pill Ship OS · M Star Chart
-          </div>
-        </div>
+      {/* Atmospheric Full-Viewport Title Screen (fades smoothly during camera glide) */}
+      {(screen === 'TITLE_MENU' || screen === 'TRANSITIONING') && (
+        <TitleScreen
+          hasSavedProgress={hasSavedProgress}
+          isTransitioning={screen === 'TRANSITIONING'}
+          globalSeed={overlaySnapshot.globalSeed}
+          currentGridX={overlaySnapshot.currentGridX}
+          currentGridY={overlaySnapshot.currentGridY}
+          activeShipName={titleActiveShip.customName}
+          activeShipModel={titleActiveShipSpec.modelName}
+          muted={muted}
+          onLaunch={handleLaunchGame}
+          onOpenNewGalaxy={handleOpenNewGalaxyModal}
+          onImportSave={handleImportSaveFromTitle}
+          onToggleMute={handleToggleMute}
+        />
       )}
 
       {/* Active Unobstructed Full-Screen Cockpit */}
       {screen === 'PLAYING' && (
-        <>
+        <div className="cockpit-fade-in">
           {/* Compact Translucent Top-Left Corner Minimap Radar */}
           {radarSettings.enabled &&
             !mapOpen &&
             !systemMapOpen &&
             !drawerOpen &&
+            !shipyardOpen &&
             !galaxyModalOpen && (
               <MinimapRadar
                 getLiveState={getLiveState}
+                showOutpostAndWaypoints={radarSettings.showOutpostAndWaypoints}
                 showBioSignatures={radarSettings.showBioSignatures}
                 showPhenomena={radarSettings.showPhenomena}
                 emInterferenceActive={cockpit.emInterferenceActive}
@@ -889,15 +1248,24 @@ export default function App() {
               />
             )}
 
-          {/* Top-Right Subtle Flight Status Indicators (Orbit Sync, Thermal Corona, Solar Flare, EM) */}
-          {!mapOpen && !systemMapOpen && !drawerOpen && !galaxyModalOpen && (
+          {/* Top-Right Subtle Flight Status Indicators (Docked / Orbit Sync, Thermal Corona, Solar Flare, EM) */}
+          {!mapOpen &&
+            !systemMapOpen &&
+            !drawerOpen &&
+            !shipyardOpen &&
+            !galaxyModalOpen && (
             <div className="fixed top-3.5 right-3.5 sm:top-4 sm:right-5 z-25 pointer-events-none flex flex-col items-end gap-1.5">
-              {cockpit.orbitSyncPlanetName && (
+              {cockpit.isDocked && cockpit.dockedStationName ? (
+                <div className="px-2.5 py-1 rounded-md border border-emerald-400/55 bg-[#061A1C]/88 font-mono text-[10px] sm:text-[11px] text-emerald-200 tracking-wide flex items-center gap-1.5 whitespace-nowrap">
+                  <Anchor className="w-3 h-3 text-emerald-300 shrink-0" />
+                  DOCKED: {cockpit.dockedStationName}
+                </div>
+              ) : cockpit.orbitSyncPlanetName ? (
                 <div className="px-2.5 py-1 rounded-md border border-emerald-500/40 bg-[#06151C]/80 font-mono text-[10px] sm:text-[11px] text-emerald-300 tracking-wide flex items-center gap-1.5 whitespace-nowrap">
                   <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse shrink-0" />
                   ORBIT SYNC: {cockpit.orbitSyncPlanetName}
                 </div>
-              )}
+              ) : null}
 
               {cockpit.emInterferenceActive && !radarSettings.enabled && (
                 <div className="px-2.5 py-1 rounded-md border border-violet-400/65 bg-[#120924]/88 font-mono text-[10px] sm:text-[11px] text-violet-200 tracking-wide flex items-center gap-1.5 whitespace-nowrap animate-pulse">
@@ -961,7 +1329,13 @@ export default function App() {
 
           {/* Mobile-First Cockpit Touch Controls & Keyboard Bridge */}
           <TouchControls
-            enabled={!mapOpen && !drawerOpen && !systemMapOpen && !galaxyModalOpen}
+            enabled={
+              !mapOpen &&
+              !drawerOpen &&
+              !shipyardOpen &&
+              !systemMapOpen &&
+              !galaxyModalOpen
+            }
             joystickSide={joystickSide}
             cruiseActive={cockpit.cruiseActive}
             cruiseToggled={cockpit.cruiseToggled}
@@ -981,25 +1355,52 @@ export default function App() {
             state={overlaySnapshot}
             joystickSide={joystickSide}
             radarSettings={radarSettings}
+            showGridGuides={showGridGuides}
+            showOrbitalPaths={showOrbitalPaths}
+            showEdgeIndicators={showEdgeIndicators}
             muted={muted}
+            lastSavedAt={lastSavedAt}
             onClose={handleCloseDrawer}
             onOpenStarChart={handleOpenStarChartFromDrawer}
             onOpenSystemMap={handleOpenSystemMapFromDrawer}
             onSetWaypoint={handleSetWaypoint}
+            onSetHomeBase={handleSetHomeBase}
+            onRenameHomeBase={handleRenameHomeBase}
+            onUndock={handleUndock}
+            onOpenShipyard={handleOpenShipyardFromDrawer}
             onChangeJoystickSide={handleChangeJoystickSide}
             onToggleMinimap={handleToggleMinimap}
             onToggleRadarFilter={handleToggleRadarFilter}
+            onToggleGridGuides={handleToggleGridGuides}
+            onToggleOrbitalPaths={handleToggleOrbitalPaths}
+            onToggleEdgeIndicators={handleToggleEdgeIndicators}
             onToggleMute={handleToggleMute}
+            onExportSave={handleExportSave}
+            onImportSave={handleImportSave}
             onOpenNewGalaxyModal={handleOpenNewGalaxyModal}
             onDebugSpawnBioNearShip={handleDebugSpawnBioNearShip}
             onDebugSpawnPhenomenaNearShip={handleDebugSpawnPhenomenaNearShip}
             onOfflineSubsystemTap={handleOfflineSubsystemTap}
           />
 
+          {/* Shipyard Fleet Hangar & Remote Fleet Telemetry Modal */}
+          <ShipyardModal
+            isOpen={shipyardOpen}
+            state={overlaySnapshot}
+            onClose={() => {
+              spaceAudio.playUiTick();
+              setShipyardOpen(false);
+            }}
+            onBoardShip={handleBoardShip}
+            onRenameShip={handleRenameShip}
+            onUndock={handleUndock}
+          />
+
           {/* Live Interactive Sector System Map Modal */}
           <SystemMapModal
             isOpen={systemMapOpen}
             getLiveState={getLiveState}
+            homeBase={overlaySnapshot.homeBase}
             activeWaypoint={activeWaypoint}
             showBioSignatures={radarSettings.showBioSignatures}
             showPhenomena={radarSettings.showPhenomena}
@@ -1008,6 +1409,8 @@ export default function App() {
               setSystemMapOpen(false);
             }}
             onSetWaypoint={handleSetWaypoint}
+            onSetHomeBase={handleSetHomeBase}
+            onRenameHomeBase={handleRenameHomeBase}
           />
 
           {/* Unrestricted Pan & Zoom Infinite Galactic Star Chart Modal */}
@@ -1022,8 +1425,10 @@ export default function App() {
             onGenerateNewSeed={handleOpenNewGalaxyModal}
             onApplyCustomSeed={applyNewUniverseSeed}
             onToggleBookmark={handleToggleBookmark}
+            onSetHomeBase={handleSetHomeBase}
+            onRenameHomeBase={handleRenameHomeBase}
           />
-        </>
+        </div>
       )}
 
       {/* New Galaxy Generator Configuration Modal */}

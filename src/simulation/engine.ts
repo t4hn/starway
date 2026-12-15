@@ -1,13 +1,12 @@
 import {
   BioSightingEvent,
-  BioSpeciesKind,
-  CosmicPhenomenonKind,
   DiscoveryState,
+  DockingEvent,
   ExhaustParticle,
   GalaxyConfig,
   HexDirection,
+  HomeBaseConfig,
   PhenomenonSightingEvent,
-  SectorBookmark,
   SectorData,
   SimulationInput,
   UniverseState,
@@ -16,7 +15,6 @@ import {
 import { createSectorEcology, updateSectorEcology } from './ecology';
 import {
   checkHexBoundaryCross,
-  clampPointToHex,
   getHexNeighborInDirection,
   getHexNeighbors,
   HEX_WARP_INSET,
@@ -29,15 +27,27 @@ import {
   updateSectorPhenomena,
 } from './phenomena';
 import {
+  createStarterHangarShips,
+  DEFAULT_ACTIVE_SHIP_ID,
+  getActiveShipSpec,
+  sanitizeShipName,
+} from './ships';
+import {
   createDefaultGalaxyConfig,
+  DEFAULT_STATION_NAME,
   generateSector,
   getAsteroidTransform,
+  getOutpostPosition,
+  getOutpostRelativeVelocity,
   getPlanetPosition,
+  getSectorOutpost,
   getStarPosition,
   HALF_SECTOR,
   sanitizeGalaxyConfig,
+  sanitizeStationName,
   SECTOR_SIZE,
   sectorKey,
+  selectHomeOutpostPlanetIndex,
   START_GRID_X,
   START_GRID_Y,
 } from './worldGen';
@@ -45,32 +55,14 @@ import {
 export const DEFAULT_SEED = 'HELIOS-265X';
 
 export const MANEUVER_MAX_SPEED = 480;
-export const CRUISE_MAX_SPEED = 1680; // ~14.4s to traverse 24,249 u apothem-to-apothem hex span
-const MANEUVER_ACCEL = 860;
-const CRUISE_ACCEL = 1980;
+export const CRUISE_MAX_SPEED = 1680; // Baseline Surveyor Cruise speed
+export const DOCKING_MAX_REL_SPEED = 45;
+const DOCKING_INPUT_THRESHOLD = 0.08;
+const DOCKING_RECAPTURE_COOLDOWN = 1.6;
+const DOCKED_BERTH_MIN_DIST = 82;
+const DOCKED_BERTH_MAX_DIST = 118;
+const DOCKED_BERTH_TARGET_DIST = 96;
 const MAX_PARTICLES = 72;
-
-const STORAGE_KEY = 'helios_drift_save_v2';
-
-interface SavedUniverseSnapshot {
-  globalSeed: string;
-  galaxyConfig?: Partial<GalaxyConfig>;
-  worldTime: number;
-  currentGridX: number;
-  currentGridY: number;
-  shipX: number;
-  shipY: number;
-  shipAngle: number;
-  cruiseToggled: boolean;
-  /** Sparse discovery map keyed by "x,y" (only VISITED and SCANNED keys stored). */
-  discovery: Record<string, DiscoveryState>;
-  /** User-pinned sector bookmarks keyed by "x,y". */
-  bookmarks?: Record<string, SectorBookmark>;
-  /** Persisted rare spaceborne life sightings keyed by "x,y". */
-  bioSightings?: Record<string, BioSpeciesKind[]>;
-  /** Persisted cosmic phenomenon sightings keyed by "x,y". */
-  phenomenonSightings?: Record<string, CosmicPhenomenonKind[]>;
-}
 
 export function getDiscoveryState(
   discovery: Record<string, DiscoveryState>,
@@ -188,8 +180,15 @@ export function createUniverseState(
       thermalHeat: 0,
       orbitSyncPlanetId: null,
       orbitSyncPlanetName: null,
+      isDocked: false,
+      dockedStationName: null,
+      dockingCooldown: 0,
     },
+    activeShipId: DEFAULT_ACTIVE_SHIP_ID,
+    hangarShips: createStarterHangarShips(),
     activeWaypoint: null,
+    homeBase: null,
+    lastDockingEvent: null,
     sectors: nextSectors,
     discovery: nextDiscovery,
     bookmarks: {},
@@ -227,245 +226,211 @@ export function getCurrentSector(state: UniverseState): SectorData {
   );
 }
 
-export function saveUniverseToStorage(state: UniverseState): void {
-  try {
-    // Store only VISITED & SCANNED keys to keep localStorage compact across infinite space
-    const sparseDiscovery: Record<string, DiscoveryState> = {};
-    for (const [k, v] of Object.entries(state.discovery)) {
-      if (v === 'VISITED' || v === 'SCANNED') {
-        sparseDiscovery[k] = v;
-      }
-    }
-
-    const snapshot: SavedUniverseSnapshot = {
-      globalSeed: state.globalSeed,
-      galaxyConfig: state.galaxyConfig,
-      worldTime: state.worldTime,
-      currentGridX: state.currentGridX,
-      currentGridY: state.currentGridY,
-      shipX: state.ship.x,
-      shipY: state.ship.y,
-      shipAngle: state.ship.angle,
-      cruiseToggled: state.ship.cruiseToggled,
-      discovery: sparseDiscovery,
-      bookmarks: state.bookmarks,
-      bioSightings: state.bioSightings,
-      phenomenonSightings: state.phenomenonSightings,
-    };
-    window.localStorage.setItem(STORAGE_KEY, JSON.stringify(snapshot));
-  } catch {
-    // Ignore storage quota or private-mode failures
+/**
+ * Designates any visited star system (with at least 1 planet) as the player's Home System,
+ * spawning a Frontier Outpost around its most habitable / primary planet.
+ */
+export function setHomeBaseSystem(
+  state: UniverseState,
+  gridX: number,
+  gridY: number,
+  stationName?: string,
+): UniverseState {
+  if (getDiscoveryState(state.discovery, gridX, gridY) !== 'VISITED') {
+    return state;
   }
+
+  const nextSectors = { ...state.sectors };
+  const targetSector = ensureSectorCached(
+    nextSectors,
+    state.globalSeed,
+    gridX,
+    gridY,
+    state.galaxyConfig,
+  );
+  if (targetSector.planets.length === 0) {
+    return state;
+  }
+
+  const isSameSector =
+    state.homeBase !== null &&
+    state.homeBase.q === gridX &&
+    state.homeBase.r === gridY;
+
+  const planetIndex =
+    isSameSector &&
+    state.homeBase &&
+    state.homeBase.planetIndex >= 0 &&
+    state.homeBase.planetIndex < targetSector.planets.length
+      ? state.homeBase.planetIndex
+      : selectHomeOutpostPlanetIndex(targetSector);
+
+  if (planetIndex < 0) return state;
+
+  const resolvedName = sanitizeStationName(
+    stationName !== undefined
+      ? stationName
+      : state.homeBase?.stationName ?? DEFAULT_STATION_NAME,
+  );
+
+  const nextHomeBase: HomeBaseConfig = {
+    q: gridX,
+    r: gridY,
+    planetIndex,
+    stationName: resolvedName,
+  };
+
+  let nextShip = state.ship;
+  let nextWaypoint = state.activeWaypoint;
+
+  if (!isSameSector) {
+    // Relocating away from the previous Home System releases any active docking lock
+    if (state.ship.isDocked) {
+      nextShip = {
+        ...state.ship,
+        isDocked: false,
+        dockedStationName: null,
+        dockingCooldown: DOCKING_RECAPTURE_COOLDOWN,
+      };
+    }
+    if (nextWaypoint?.targetKind === 'OUTPOST') {
+      nextWaypoint = null;
+    }
+  } else {
+    if (state.ship.isDocked) {
+      nextShip = {
+        ...state.ship,
+        dockedStationName: resolvedName,
+      };
+    }
+    if (nextWaypoint?.targetKind === 'OUTPOST') {
+      nextWaypoint = {
+        ...nextWaypoint,
+        label: resolvedName,
+      };
+    }
+  }
+
+  return {
+    ...state,
+    sectors: nextSectors,
+    homeBase: nextHomeBase,
+    ship: nextShip,
+    activeWaypoint: nextWaypoint,
+  };
 }
 
-export function loadUniverseFromStorage(): UniverseState | null {
-  try {
-    const raw = window.localStorage.getItem(STORAGE_KEY);
-    if (!raw) return null;
-    const parsed = JSON.parse(raw) as Partial<SavedUniverseSnapshot>;
-    if (
-      typeof parsed.globalSeed !== 'string' ||
-      parsed.globalSeed.trim().length === 0
-    ) {
-      return null;
-    }
+/**
+ * Updates the custom station name of the active Home Base Frontier Outpost.
+ */
+export function renameHomeBaseStation(
+  state: UniverseState,
+  newName: string,
+): UniverseState {
+  if (!state.homeBase) return state;
+  const cleaned = sanitizeStationName(newName);
+  const nextHomeBase: HomeBaseConfig = {
+    ...state.homeBase,
+    stationName: cleaned,
+  };
+  const nextShip = state.ship.isDocked
+    ? { ...state.ship, dockedStationName: cleaned }
+    : state.ship;
+  const nextWaypoint =
+    state.activeWaypoint?.targetKind === 'OUTPOST'
+      ? { ...state.activeWaypoint, label: cleaned }
+      : state.activeWaypoint;
 
-    const galaxyConfig = sanitizeGalaxyConfig(
-      parsed.galaxyConfig,
-      parsed.globalSeed,
-    );
-    const globalSeed = galaxyConfig.seed;
-    const gx =
-      typeof parsed.currentGridX === 'number' && Number.isFinite(parsed.currentGridX)
-        ? Math.trunc(parsed.currentGridX)
-        : START_GRID_X;
-    const gy =
-      typeof parsed.currentGridY === 'number' && Number.isFinite(parsed.currentGridY)
-        ? Math.trunc(parsed.currentGridY)
-        : START_GRID_Y;
+  return {
+    ...state,
+    homeBase: nextHomeBase,
+    ship: nextShip,
+    activeWaypoint: nextWaypoint,
+  };
+}
 
-    const restoredDiscovery: Record<string, DiscoveryState> = {};
-    const restoredSectors: Record<string, SectorData> = {};
+/**
+ * Smoothly releases the ship from Station-Keeping / Docked state (e.g. from Ship OS drawer).
+ */
+export function undockShip(state: UniverseState): UniverseState {
+  if (!state.ship.isDocked) return state;
+  const activeSector = getCurrentSector(state);
+  const activeOutpost = getSectorOutpost(activeSector, state.homeBase);
+  const relVel = activeOutpost
+    ? getOutpostRelativeVelocity(activeOutpost, state.worldTime)
+    : { x: 0, y: 0 };
+  const nextEventId = state.eventCounter + 1;
+  const stationName =
+    state.ship.dockedStationName ??
+    activeOutpost?.stationName ??
+    DEFAULT_STATION_NAME;
 
-    if (parsed.discovery && typeof parsed.discovery === 'object') {
-      for (const [k, val] of Object.entries(parsed.discovery)) {
-        if (val !== 'SCANNED' && val !== 'VISITED') continue;
-        const parts = k.split(',');
-        if (parts.length !== 2) continue;
-        const sx = Number(parts[0]);
-        const sy = Number(parts[1]);
-        if (Number.isInteger(sx) && Number.isInteger(sy)) {
-          const normKey = sectorKey(sx, sy);
-          restoredDiscovery[normKey] = val;
-          ensureSectorCached(
-            restoredSectors,
-            globalSeed,
-            sx,
-            sy,
-            galaxyConfig,
-          );
-        }
-      }
-    }
+  return {
+    ...state,
+    eventCounter: nextEventId,
+    lastDockingEvent: {
+      id: nextEventId,
+      docked: false,
+      stationName,
+    },
+    ship: {
+      ...state.ship,
+      vx: relVel.x,
+      vy: relVel.y,
+      speed: Math.hypot(relVel.x, relVel.y),
+      isDocked: false,
+      dockedStationName: null,
+      dockingCooldown: DOCKING_RECAPTURE_COOLDOWN,
+    },
+  };
+}
 
-    const restoredBookmarks: Record<string, SectorBookmark> = {};
-    if (parsed.bookmarks && typeof parsed.bookmarks === 'object') {
-      for (const bm of Object.values(parsed.bookmarks)) {
-        if (
-          bm &&
-          typeof bm === 'object' &&
-          Number.isInteger(bm.gridX) &&
-          Number.isInteger(bm.gridY) &&
-          typeof bm.label === 'string'
-        ) {
-          const normKey = sectorKey(bm.gridX, bm.gridY);
-          restoredBookmarks[normKey] = {
-            sectorKey: normKey,
-            gridX: bm.gridX,
-            gridY: bm.gridY,
-            label: bm.label,
-            createdAt: typeof bm.createdAt === 'number' ? bm.createdAt : 0,
-          };
-        }
-      }
-    }
+/**
+ * Swaps the player's active hull while docked at their Home Outpost.
+ * Preserves station-keeping coordinates cleanly and clears transient exhaust trails.
+ */
+export function boardHangarShip(
+  state: UniverseState,
+  shipId: string,
+): UniverseState {
+  if (!state.ship.isDocked) return state;
+  if (state.activeShipId === shipId) return state;
+  const target = state.hangarShips.find((s) => s.id === shipId);
+  if (!target) return state;
 
-    const validSpecies = new Set<BioSpeciesKind>([
-      'VOID_LEVIATHAN',
-      'CORONA_MANTA',
-      'ASTEROID_SWARMER',
-      'AETHER_JELLY',
-    ]);
-    const restoredBioSightings: Record<string, BioSpeciesKind[]> = {};
-    if (parsed.bioSightings && typeof parsed.bioSightings === 'object') {
-      for (const [k, list] of Object.entries(parsed.bioSightings)) {
-        if (!Array.isArray(list)) continue;
-        const filtered = Array.from(
-          new Set(
-            list.filter(
-              (sp): sp is BioSpeciesKind =>
-                typeof sp === 'string' && validSpecies.has(sp as BioSpeciesKind),
-            ),
-          ),
-        );
-        if (filtered.length > 0) {
-          restoredBioSightings[k] = filtered;
-        }
-      }
-    }
+  return {
+    ...state,
+    activeShipId: target.id,
+    particles: [],
+    particleAccumulator: 0,
+    ship: {
+      ...state.ship,
+      thrustLevel: 0,
+    },
+  };
+}
 
-    const validPhenomena = new Set<CosmicPhenomenonKind>([
-      'SUPERNOVA_REMNANT',
-      'MAGNETAR',
-      'ION_STORM',
-      'PROTO_PLANETARY_DISK',
-    ]);
-    const restoredPhenomenonSightings: Record<string, CosmicPhenomenonKind[]> = {};
-    if (
-      parsed.phenomenonSightings &&
-      typeof parsed.phenomenonSightings === 'object'
-    ) {
-      for (const [k, list] of Object.entries(parsed.phenomenonSightings)) {
-        if (!Array.isArray(list)) continue;
-        const filtered = Array.from(
-          new Set(
-            list.filter(
-              (ph): ph is CosmicPhenomenonKind =>
-                typeof ph === 'string' &&
-                validPhenomena.has(ph as CosmicPhenomenonKind),
-            ),
-          ),
-        );
-        if (filtered.length > 0) {
-          restoredPhenomenonSightings[k] = filtered;
-        }
-      }
-    }
+/**
+ * Updates the custom callsign of any owned ship in the player's hangar roster.
+ */
+export function renameHangarShip(
+  state: UniverseState,
+  shipId: string,
+  newName: string,
+): UniverseState {
+  const idx = state.hangarShips.findIndex((s) => s.id === shipId);
+  if (idx < 0) return state;
+  const existing = state.hangarShips[idx];
+  const cleaned = sanitizeShipName(newName, existing.hullType);
+  if (cleaned === existing.customName) return state;
 
-    const { nextDiscovery, nextSectors } = applySectorDiscovery(
-      restoredDiscovery,
-      restoredSectors,
-      globalSeed,
-      gx,
-      gy,
-      galaxyConfig,
-    );
-
-    // Hydrate persisted bio & phenomenon sightings onto cached sectors
-    for (const [k, speciesList] of Object.entries(restoredBioSightings)) {
-      const sec = nextSectors[k];
-      if (sec) {
-        nextSectors[k] = {
-          ...sec,
-          sightedSpecies: speciesList,
-        };
-      }
-    }
-    for (const [k, phenList] of Object.entries(restoredPhenomenonSightings)) {
-      const sec = nextSectors[k];
-      if (sec) {
-        nextSectors[k] = {
-          ...sec,
-          sightedPhenomena: phenList,
-        };
-      }
-    }
-
-    const base = createUniverseState(galaxyConfig);
-    const rawShipX =
-      typeof parsed.shipX === 'number' && Number.isFinite(parsed.shipX)
-        ? parsed.shipX
-        : 0;
-    const rawShipY =
-      typeof parsed.shipY === 'number' && Number.isFinite(parsed.shipY)
-        ? parsed.shipY
-        : 2940;
-    const clampedShipPos = clampPointToHex(
-      rawShipX,
-      rawShipY,
-      SECTOR_HEX_APOTHEM - 250,
-    );
-    const sx = clampedShipPos.x;
-    const sy = clampedShipPos.y;
-    const restoredWorldTime =
-      typeof parsed.worldTime === 'number' && Number.isFinite(parsed.worldTime)
-        ? Math.max(0, parsed.worldTime)
-        : 0;
-
-    const currentSec = nextSectors[sectorKey(gx, gy)];
-    const restoredEcology = createSectorEcology(currentSec, restoredWorldTime);
-    const restoredPhenomenaState = createSectorPhenomenaState(
-      currentSec,
-      restoredWorldTime,
-    );
-
-    return {
-      ...base,
-      worldTime: restoredWorldTime,
-      currentGridX: gx,
-      currentGridY: gy,
-      sectors: nextSectors,
-      discovery: nextDiscovery,
-      bookmarks: restoredBookmarks,
-      bioSightings: restoredBioSightings,
-      phenomenonSightings: restoredPhenomenonSightings,
-      ecology: restoredEcology,
-      phenomenaState: restoredPhenomenaState,
-      ship: {
-        ...base.ship,
-        x: sx,
-        y: sy,
-        angle:
-          typeof parsed.shipAngle === 'number' && Number.isFinite(parsed.shipAngle)
-            ? parsed.shipAngle
-            : -Math.PI / 2,
-        cruiseToggled: Boolean(parsed.cruiseToggled),
-        cruiseActive: Boolean(parsed.cruiseToggled),
-      },
-    };
-  } catch {
-    return null;
-  }
+  const nextHangar = state.hangarShips.map((ship, i) =>
+    i === idx ? { ...ship, customName: cleaned } : ship,
+  );
+  return {
+    ...state,
+    hangarShips: nextHangar,
+  };
 }
 
 function normalizeAngleDiff(target: number, current: number): number {
@@ -491,7 +456,16 @@ export function advanceWorldTimeOnly(
   let { x, y } = state.ship;
 
   const activeSector = getCurrentSector(state);
-  if (state.ship.orbitSyncPlanetId && !state.ship.cruiseActive) {
+  const activeOutpost = getSectorOutpost(activeSector, state.homeBase);
+  if (state.ship.isDocked && activeOutpost) {
+    const hostPlanet = activeSector.planets[activeOutpost.planetIndex];
+    if (hostPlanet) {
+      const prevPos = getOutpostPosition(activeOutpost, hostPlanet, prevWorldTime);
+      const nextPos = getOutpostPosition(activeOutpost, hostPlanet, worldTime);
+      x += nextPos.x - prevPos.x;
+      y += nextPos.y - prevPos.y;
+    }
+  } else if (state.ship.orbitSyncPlanetId && !state.ship.cruiseActive) {
     const planet = activeSector.planets.find(
       (p) => p.id === state.ship.orbitSyncPlanetId,
     );
@@ -563,162 +537,357 @@ export function updateSimulation(
   }
 
   let { x, y, vx, vy, angle } = state.ship;
+  const activeSpec = getActiveShipSpec(state.hangarShips, state.activeShipId);
   const activeSector = getCurrentSector(state);
+  const activeOutpost = getSectorOutpost(activeSector, state.homeBase);
+  const outpostPlanet = activeOutpost
+    ? activeSector.planets[activeOutpost.planetIndex]
+    : undefined;
 
-  // Co-Moving Planetary Frame: when within a planet's local gravity sphere and Cruise is OFF,
-  // carry the ship smoothly with the planet's orbital displacement while preserving local flight.
+  let isDocked = state.ship.isDocked;
+  let dockedStationName = state.ship.dockedStationName;
+  let dockingCooldown = Math.max(0, state.ship.dockingCooldown - dt);
+  let lastDockingEvent: DockingEvent | null = state.lastDockingEvent;
+  let eventCounter = state.eventCounter;
+
+  // Release docking cleanly if outpost no longer exists in this sector, or if thrust / CRUISE engaged
+  if (isDocked) {
+    if (!activeOutpost || !outpostPlanet) {
+      isDocked = false;
+      dockedStationName = null;
+      dockingCooldown = DOCKING_RECAPTURE_COOLDOWN;
+    } else if (cruiseActive || inputMag > DOCKING_INPUT_THRESHOLD) {
+      const releaseVel = getOutpostRelativeVelocity(activeOutpost, prevWorldTime);
+      vx = releaseVel.x;
+      vy = releaseVel.y;
+      isDocked = false;
+      dockedStationName = null;
+      dockingCooldown = DOCKING_RECAPTURE_COOLDOWN;
+      eventCounter += 1;
+      lastDockingEvent = {
+        id: eventCounter,
+        docked: false,
+        stationName: activeOutpost.stationName,
+      };
+    }
+  }
+
   let orbitSyncPlanetId: string | null = null;
   let orbitSyncPlanetName: string | null = null;
-  if (!cruiseActive && activeSector.planets.length > 0) {
-    let bestDistSq = Infinity;
-    let bestIndex = -1;
-    for (let i = 0; i < activeSector.planets.length; i++) {
-      const planet = activeSector.planets[i];
-      const pPos = getPlanetPosition(planet, prevWorldTime);
-      const dx = x - pPos.x;
-      const dy = y - pPos.y;
-      const distSq = dx * dx + dy * dy;
-      const sphereR = planet.gravitySphereRadius;
-      if (distSq <= sphereR * sphereR && distSq < bestDistSq) {
-        bestDistSq = distSq;
-        bestIndex = i;
-      }
-    }
-
-    if (bestIndex >= 0) {
-      const syncedPlanet = activeSector.planets[bestIndex];
-      orbitSyncPlanetId = syncedPlanet.id;
-      orbitSyncPlanetName = syncedPlanet.name;
-      if (dt > 0) {
-        const prevPos = getPlanetPosition(syncedPlanet, prevWorldTime);
-        const nextPos = getPlanetPosition(syncedPlanet, worldTime);
-        x += nextPos.x - prevPos.x;
-        y += nextPos.y - prevPos.y;
-      }
-    }
-  }
-
-  const targetMaxSpeed = cruiseActive ? CRUISE_MAX_SPEED : MANEUVER_MAX_SPEED;
-  const accelRate = cruiseActive ? CRUISE_ACCEL : MANEUVER_ACCEL;
-
-  if (inputMag > 0.01) {
-    const desiredAngle = Math.atan2(iy, ix);
-    const diff = normalizeAngleDiff(desiredAngle, angle);
-    const turnSpeed = cruiseActive ? 6.8 : 9.5;
-    const maxStep = turnSpeed * dt;
-    if (Math.abs(diff) <= maxStep) {
-      angle = desiredAngle;
-    } else {
-      angle += Math.sign(diff) * maxStep;
-    }
-
-    vx += ix * accelRate * dt;
-    vy += iy * accelRate * dt;
-
-    const damping = Math.exp(-(cruiseActive ? 0.72 : 1.35) * dt);
-    const desiredVx = ix * targetMaxSpeed;
-    const desiredVy = iy * targetMaxSpeed;
-    vx = desiredVx + (vx - desiredVx) * damping;
-    vy = desiredVy + (vy - desiredVy) * damping;
-  } else {
-    const coastDrag = Math.exp(-(cruiseActive ? 0.85 : 1.75) * dt);
-    vx *= coastDrag;
-    vy *= coastDrag;
-    if (Math.hypot(vx, vy) < 1.5) {
-      vx = 0;
-      vy = 0;
-    }
-  }
-
-  // Stellar & Exotic Gravity Wells (gentle bounded inverse-square pull),
-  // Thermal Corona proximity, and Neutron Star relativistic beam sweep glow
   let gravityPullIntensity = 0;
   let targetBeamGlow = 0;
   let targetThermalHeat = 0;
   let cameraShake = Math.max(0, state.cameraShake - dt * 16);
+  let speed = Math.hypot(vx, vy);
+  let asteroidBumpCounter = state.asteroidBumpCounter;
 
-  if (dt > 0 && activeSector.stars.length > 0) {
-    for (const star of activeSector.stars) {
-      const sPos = getStarPosition(star, worldTime);
-      const dx = sPos.x - x;
-      const dy = sPos.y - y;
+  if (isDocked && activeOutpost && outpostPlanet) {
+    // Station-Keeping / Docked orbital lock: carry ship deterministically with station around planet & star
+    const prevOutpostPos = getOutpostPosition(
+      activeOutpost,
+      outpostPlanet,
+      prevWorldTime,
+    );
+    const nextOutpostPos = getOutpostPosition(
+      activeOutpost,
+      outpostPlanet,
+      worldTime,
+    );
+    if (dt > 0) {
+      x += nextOutpostPos.x - prevOutpostPos.x;
+      y += nextOutpostPos.y - prevOutpostPos.y;
+
+      // Gently settle into a crisp berth outside the station hull while preserving approach bearing
+      const dx = x - nextOutpostPos.x;
+      const dy = y - nextOutpostPos.y;
       const dist = Math.hypot(dx, dy);
+      if (dist < DOCKED_BERTH_MIN_DIST || dist > DOCKED_BERTH_MAX_DIST) {
+        const bearing = dist > 0.5 ? Math.atan2(dy, dx) : angle + Math.PI;
+        const settleT = 1 - Math.exp(-3.4 * dt);
+        const nextDist = dist + (DOCKED_BERTH_TARGET_DIST - dist) * settleT;
+        x = nextOutpostPos.x + Math.cos(bearing) * nextDist;
+        y = nextOutpostPos.y + Math.sin(bearing) * nextDist;
+      }
+    }
 
-      if (
-        star.gravityRadius > 0 &&
-        star.gravityStrength > 0 &&
-        dist < star.gravityRadius &&
-        dist > 1
-      ) {
-        const isBlackHole = star.objectKind === 'BLACK_HOLE';
-        const safeInnerRadius = isBlackHole
-          ? star.radius * 2.15
-          : star.radius * 1.18;
-        const refDist = isBlackHole ? star.radius * 2.5 : star.radius * 1.85;
-        const invSq = Math.min(1, (refDist * refDist) / (dist * dist));
-        const edgeFade = Math.max(0, 1 - dist / star.gravityRadius);
-        const pullFactor = invSq * (0.22 + 0.78 * edgeFade);
-        gravityPullIntensity = Math.max(gravityPullIntensity, pullFactor);
+    vx = 0;
+    vy = 0;
+    speed = 0;
+    orbitSyncPlanetId = outpostPlanet.id;
+    orbitSyncPlanetName = outpostPlanet.name;
+    dockedStationName = activeOutpost.stationName;
+  } else {
+    // Co-Moving Planetary Frame: when within a planet's local gravity sphere (or its outpost docking vicinity)
+    // and Cruise is OFF, carry the ship smoothly with the planet's orbital displacement while preserving local flight.
+    if (!cruiseActive && activeSector.planets.length > 0) {
+      let bestDistSq = Infinity;
+      let bestIndex = -1;
+      for (let i = 0; i < activeSector.planets.length; i++) {
+        const planet = activeSector.planets[i];
+        const pPos = getPlanetPosition(planet, prevWorldTime);
+        const dx = x - pPos.x;
+        const dy = y - pPos.y;
+        const distSq = dx * dx + dy * dy;
+        const sphereR = planet.gravitySphereRadius;
+        if (distSq <= sphereR * sphereR && distSq < bestDistSq) {
+          bestDistSq = distSq;
+          bestIndex = i;
+        }
+      }
 
-        const nx = dx / dist;
-        const ny = dy / dist;
-        if (dist > safeInnerRadius) {
-          // Gentle inverse-square pull, always comfortably escapable with thrusters
-          const pullAccel = star.gravityStrength * pullFactor;
-          vx += nx * pullAccel * dt;
-          vy += ny * pullAccel * dt;
-        } else {
-          // Soft boundary cushion outside event horizon / photosphere
-          x = sPos.x - nx * safeInnerRadius;
-          y = sPos.y - ny * safeInnerRadius;
-          const inwardSpeed = vx * nx + vy * ny;
-          if (inwardSpeed > 0) {
-            vx -= nx * inwardSpeed * 1.18;
-            vy -= ny * inwardSpeed * 1.18;
+      // Ensure smooth co-moving frame across the full 220 u docking ring around the Home Outpost
+      if (bestIndex < 0 && activeOutpost && outpostPlanet) {
+        const oPos = getOutpostPosition(activeOutpost, outpostPlanet, prevWorldTime);
+        const odx = x - oPos.x;
+        const ody = y - oPos.y;
+        const captureR = activeOutpost.dockingRingRadius + 90;
+        if (odx * odx + ody * ody <= captureR * captureR) {
+          bestIndex = activeOutpost.planetIndex;
+        }
+      }
+
+      if (bestIndex >= 0) {
+        const syncedPlanet = activeSector.planets[bestIndex];
+        orbitSyncPlanetId = syncedPlanet.id;
+        orbitSyncPlanetName = syncedPlanet.name;
+        if (dt > 0) {
+          const prevPos = getPlanetPosition(syncedPlanet, prevWorldTime);
+          const nextPos = getPlanetPosition(syncedPlanet, worldTime);
+          x += nextPos.x - prevPos.x;
+          y += nextPos.y - prevPos.y;
+        }
+      }
+    }
+
+    const targetMaxSpeed = cruiseActive
+      ? activeSpec.cruiseMaxSpeed
+      : activeSpec.maneuverMaxSpeed;
+    const accelRate = cruiseActive
+      ? activeSpec.cruiseAccel
+      : activeSpec.maneuverAccel;
+
+    if (inputMag > 0.01) {
+      const desiredAngle = Math.atan2(iy, ix);
+      const diff = normalizeAngleDiff(desiredAngle, angle);
+      const turnSpeed = cruiseActive
+        ? activeSpec.cruiseTurnSpeed
+        : activeSpec.maneuverTurnSpeed;
+      const maxStep = turnSpeed * dt;
+      if (Math.abs(diff) <= maxStep) {
+        angle = desiredAngle;
+      } else {
+        angle += Math.sign(diff) * maxStep;
+      }
+
+      vx += ix * accelRate * dt;
+      vy += iy * accelRate * dt;
+
+      const damping = Math.exp(
+        -(cruiseActive ? activeSpec.cruiseDamping : activeSpec.maneuverDamping) *
+          dt,
+      );
+      const desiredVx = ix * targetMaxSpeed;
+      const desiredVy = iy * targetMaxSpeed;
+      vx = desiredVx + (vx - desiredVx) * damping;
+      vy = desiredVy + (vy - desiredVy) * damping;
+    } else {
+      const coastDrag = Math.exp(
+        -(cruiseActive
+          ? activeSpec.cruiseCoastDrag
+          : activeSpec.maneuverCoastDrag) * dt,
+      );
+      vx *= coastDrag;
+      vy *= coastDrag;
+      if (Math.hypot(vx, vy) < 1.5) {
+        vx = 0;
+        vy = 0;
+      }
+    }
+
+    // Stellar & Exotic Gravity Wells (gentle bounded inverse-square pull),
+    // Thermal Corona proximity, and Neutron Star relativistic beam sweep glow
+    if (dt > 0 && activeSector.stars.length > 0) {
+      for (const star of activeSector.stars) {
+        const sPos = getStarPosition(star, worldTime);
+        const dx = sPos.x - x;
+        const dy = sPos.y - y;
+        const dist = Math.hypot(dx, dy);
+
+        if (
+          star.gravityRadius > 0 &&
+          star.gravityStrength > 0 &&
+          dist < star.gravityRadius &&
+          dist > 1
+        ) {
+          const isBlackHole = star.objectKind === 'BLACK_HOLE';
+          const safeInnerRadius = isBlackHole
+            ? star.radius * 2.15
+            : star.radius * 1.18;
+          const refDist = isBlackHole ? star.radius * 2.5 : star.radius * 1.85;
+          const invSq = Math.min(1, (refDist * refDist) / (dist * dist));
+          const edgeFade = Math.max(0, 1 - dist / star.gravityRadius);
+          const pullFactor = invSq * (0.22 + 0.78 * edgeFade);
+          gravityPullIntensity = Math.max(gravityPullIntensity, pullFactor);
+
+          const nx = dx / dist;
+          const ny = dy / dist;
+          if (dist > safeInnerRadius) {
+            // Gentle inverse-square pull, always comfortably escapable with thrusters
+            const pullAccel = star.gravityStrength * pullFactor;
+            vx += nx * pullAccel * dt;
+            vy += ny * pullAccel * dt;
+          } else {
+            // Soft boundary cushion outside event horizon / photosphere
+            x = sPos.x - nx * safeInnerRadius;
+            y = sPos.y - ny * safeInnerRadius;
+            const inwardSpeed = vx * nx + vy * ny;
+            if (inwardSpeed > 0) {
+              vx -= nx * inwardSpeed * 1.18;
+              vy -= ny * inwardSpeed * 1.18;
+            }
+            // Gentle outward thermal/horizon push
+            vx -= nx * 95 * dt;
+            vy -= ny * 95 * dt;
           }
-          // Gentle outward thermal/horizon push
-          vx -= nx * 95 * dt;
-          vy -= ny * 95 * dt;
+        }
+
+        // Thermal corona proximity for luminous stars
+        if (star.objectKind !== 'BLACK_HOLE') {
+          const heatOuter = star.radius * 2.7;
+          const heatInner = star.radius * 1.24;
+          if (dist < heatOuter) {
+            const heat = Math.max(
+              0,
+              Math.min(1, 1 - (dist - heatInner) / (heatOuter - heatInner)),
+            );
+            targetThermalHeat = Math.max(targetThermalHeat, heat);
+          }
+        }
+
+        // Neutron Star rotating relativistic pulsar beam sweep
+        if (
+          star.objectKind === 'NEUTRON_STAR' &&
+          star.beamRotationSpeed !== undefined &&
+          star.beamInitialAngle !== undefined &&
+          dist < 4200 &&
+          dist > 1
+        ) {
+          const beamAngle =
+            star.beamInitialAngle + worldTime * star.beamRotationSpeed;
+          const shipAngleFromStar = Math.atan2(y - sPos.y, x - sPos.x);
+          const d1 = Math.abs(normalizeAngleDiff(beamAngle, shipAngleFromStar));
+          const d2 = Math.abs(
+            normalizeAngleDiff(beamAngle + Math.PI, shipAngleFromStar),
+          );
+          const minBeamDiff = Math.min(d1, d2);
+          const beamHalfWidth = 0.14;
+          if (minBeamDiff < beamHalfWidth) {
+            const angularStrength = 1 - minBeamDiff / beamHalfWidth;
+            const distStrength = Math.max(0.2, 1 - dist / 4200);
+            targetBeamGlow = Math.max(
+              targetBeamGlow,
+              angularStrength * distStrength,
+            );
+          }
         }
       }
+    }
 
-      // Thermal corona proximity for luminous stars
-      if (star.objectKind !== 'BLACK_HOLE') {
-        const heatOuter = star.radius * 2.7;
-        const heatInner = star.radius * 1.24;
-        if (dist < heatOuter) {
-          const heat = Math.max(
-            0,
-            Math.min(1, 1 - (dist - heatInner) / (heatOuter - heatInner)),
-          );
-          targetThermalHeat = Math.max(targetThermalHeat, heat);
+    // Smoothly rein in speed if exiting supercruise back into maneuvering mode
+    speed = Math.hypot(vx, vy);
+    if (speed > targetMaxSpeed) {
+      const decelRate = 2400 * dt;
+      const nextSpeed = Math.max(targetMaxSpeed, speed - decelRate);
+      const scale = nextSpeed / speed;
+      vx *= scale;
+      vy *= scale;
+      speed = nextSpeed;
+    }
+
+    x += vx * dt;
+    y += vy * dt;
+
+    // Physical Asteroid Belt collision deflection (drifting orbiting rock clusters)
+    if (dt > 0 && activeSector.asteroidBelts.length > 0) {
+      const rFromOrigin = Math.hypot(x, y);
+      let bumpedThisFrame = false;
+
+      for (const belt of activeSector.asteroidBelts) {
+        if (
+          rFromOrigin < belt.innerRadius - 120 ||
+          rFromOrigin > belt.outerRadius + 120
+        ) {
+          continue;
+        }
+
+        for (const ast of belt.asteroids) {
+          const astTransform = getAsteroidTransform(ast, worldTime);
+          const adx = x - astTransform.x;
+          const ady = y - astTransform.y;
+          const minSep = ast.radius + activeSpec.collisionRadius;
+          const distSq = adx * adx + ady * ady;
+          if (distSq < minSep * minSep) {
+            const d = Math.sqrt(distSq) || 0.001;
+            const nx = adx / d;
+            const ny = ady / d;
+
+            // Smoothly push outside physical rock radius
+            x = astTransform.x + nx * minSep;
+            y = astTransform.y + ny * minSep;
+
+            // Subtle physical glancing deflection relative to asteroid orbital velocity
+            const astAngle = ast.initialAngle + worldTime * ast.orbitSpeed;
+            const astVx = -Math.sin(astAngle) * ast.orbitRadius * ast.orbitSpeed;
+            const astVy = Math.cos(astAngle) * ast.orbitRadius * ast.orbitSpeed;
+            const relVn = (vx - astVx) * nx + (vy - astVy) * ny;
+            if (relVn < 0) {
+              const bounceImpulse = -relVn * 1.48 + 48;
+              vx += nx * bounceImpulse;
+              vy += ny * bounceImpulse;
+            } else {
+              vx += nx * 36;
+              vy += ny * 36;
+            }
+            speed = Math.hypot(vx, vy);
+            cameraShake = Math.max(cameraShake, 3.6);
+            if (!bumpedThisFrame) {
+              bumpedThisFrame = true;
+              asteroidBumpCounter += 1;
+            }
+          }
         }
       }
+    }
 
-      // Neutron Star rotating relativistic pulsar beam sweep
-      if (
-        star.objectKind === 'NEUTRON_STAR' &&
-        star.beamRotationSpeed !== undefined &&
-        star.beamInitialAngle !== undefined &&
-        dist < 4200 &&
-        dist > 1
-      ) {
-        const beamAngle =
-          star.beamInitialAngle + worldTime * star.beamRotationSpeed;
-        const shipAngleFromStar = Math.atan2(y - sPos.y, x - sPos.x);
-        const d1 = Math.abs(normalizeAngleDiff(beamAngle, shipAngleFromStar));
-        const d2 = Math.abs(
-          normalizeAngleDiff(beamAngle + Math.PI, shipAngleFromStar),
-        );
-        const minBeamDiff = Math.min(d1, d2);
-        const beamHalfWidth = 0.14;
-        if (minBeamDiff < beamHalfWidth) {
-          const angularStrength = 1 - minBeamDiff / beamHalfWidth;
-          const distStrength = Math.max(0.2, 1 - dist / 4200);
-          targetBeamGlow = Math.max(
-            targetBeamGlow,
-            angularStrength * distStrength,
-          );
+    // Automatic Station-Keeping / Docking lock when inside the 220 u Docking Ring
+    // with CRUISE OFF, low relative speed (< 45 u/s), and thrust idle
+    if (
+      dt > 0 &&
+      activeOutpost &&
+      outpostPlanet &&
+      !cruiseActive &&
+      dockingCooldown <= 0 &&
+      inputMag <= DOCKING_INPUT_THRESHOLD
+    ) {
+      const outpostPos = getOutpostPosition(activeOutpost, outpostPlanet, worldTime);
+      const distToOutpost = Math.hypot(x - outpostPos.x, y - outpostPos.y);
+      if (distToOutpost <= activeOutpost.dockingRingRadius) {
+        const outpostRelVel = getOutpostRelativeVelocity(activeOutpost, worldTime);
+        const relSpeed = Math.hypot(vx - outpostRelVel.x, vy - outpostRelVel.y);
+        if (relSpeed < DOCKING_MAX_REL_SPEED) {
+          isDocked = true;
+          dockedStationName = activeOutpost.stationName;
+          vx = 0;
+          vy = 0;
+          speed = 0;
+          orbitSyncPlanetId = outpostPlanet.id;
+          orbitSyncPlanetName = outpostPlanet.name;
+          eventCounter += 1;
+          lastDockingEvent = {
+            id: eventCounter,
+            docked: true,
+            stationName: activeOutpost.stationName,
+          };
         }
       }
     }
@@ -735,80 +904,23 @@ export function updateSimulation(
     cameraShake = Math.max(cameraShake, (thermalHeat - 0.25) * 3.1);
   }
 
-  // Smoothly rein in speed if exiting supercruise back into maneuvering mode
-  let speed = Math.hypot(vx, vy);
-  if (speed > targetMaxSpeed) {
-    const decelRate = 2400 * dt;
-    const nextSpeed = Math.max(targetMaxSpeed, speed - decelRate);
-    const scale = nextSpeed / speed;
-    vx *= scale;
-    vy *= scale;
-    speed = nextSpeed;
-  }
-
-  x += vx * dt;
-  y += vy * dt;
-
-  // Physical Asteroid Belt collision deflection (drifting orbiting rock clusters)
-  let asteroidBumpCounter = state.asteroidBumpCounter;
-  if (dt > 0 && activeSector.asteroidBelts.length > 0) {
-    const rFromOrigin = Math.hypot(x, y);
-    let bumpedThisFrame = false;
-
-    for (const belt of activeSector.asteroidBelts) {
-      if (
-        rFromOrigin < belt.innerRadius - 120 ||
-        rFromOrigin > belt.outerRadius + 120
-      ) {
-        continue;
-      }
-
-      for (const ast of belt.asteroids) {
-        const astTransform = getAsteroidTransform(ast, worldTime);
-        const adx = x - astTransform.x;
-        const ady = y - astTransform.y;
-        const minSep = ast.radius + 17;
-        const distSq = adx * adx + ady * ady;
-        if (distSq < minSep * minSep) {
-          const d = Math.sqrt(distSq) || 0.001;
-          const nx = adx / d;
-          const ny = ady / d;
-
-          // Smoothly push outside physical rock radius
-          x = astTransform.x + nx * minSep;
-          y = astTransform.y + ny * minSep;
-
-          // Subtle physical glancing deflection relative to asteroid orbital velocity
-          const astAngle = ast.initialAngle + worldTime * ast.orbitSpeed;
-          const astVx = -Math.sin(astAngle) * ast.orbitRadius * ast.orbitSpeed;
-          const astVy = Math.cos(astAngle) * ast.orbitRadius * ast.orbitSpeed;
-          const relVn = (vx - astVx) * nx + (vy - astVy) * ny;
-          if (relVn < 0) {
-            const bounceImpulse = -relVn * 1.48 + 48;
-            vx += nx * bounceImpulse;
-            vy += ny * bounceImpulse;
-          } else {
-            vx += nx * 36;
-            vy += ny * 36;
-          }
-          speed = Math.hypot(vx, vy);
-          cameraShake = Math.max(cameraShake, 3.6);
-          if (!bumpedThisFrame) {
-            bumpedThisFrame = true;
-            asteroidBumpCounter += 1;
-          }
-        }
-      }
-    }
-  }
-
   // Autonomous Spaceborne Ecosystem tick (Void Leviathans, Corona Mantas, Asteroid Swarmers, Aether Jellies)
   let bioSightings = state.bioSightings;
   let lastBioSightingEvent: BioSightingEvent | null = state.lastBioSightingEvent;
   let radarStaticIntensity = Math.max(0, state.radarStaticIntensity - dt * 0.72);
   let bioPulseCounter = state.bioPulseCounter;
   let sectors = state.sectors;
-  let eventCounter = state.eventCounter;
+
+  // Track cumulative flight distance odometer on the active ship
+  let hangarShips = state.hangarShips;
+  const flightStepDist = !isDocked && dt > 0 ? Math.hypot(vx * dt, vy * dt) : 0;
+  if (flightStepDist > 0.01) {
+    hangarShips = state.hangarShips.map((s) =>
+      s.id === state.activeShipId
+        ? { ...s, totalDistanceFlown: s.totalDistanceFlown + flightStepDist }
+        : s,
+    );
+  }
 
   const ecoResult = updateSectorEcology(
     state.ecology,
@@ -826,6 +938,7 @@ export function updateSimulation(
     },
     worldTime,
     dt,
+    activeSpec.sightingRangeMultiplier,
   );
   let ecology = ecoResult.nextEcology;
 
@@ -903,6 +1016,8 @@ export function updateSimulation(
     },
     worldTime,
     dt,
+    false,
+    activeSpec.sightingRangeMultiplier,
   );
   let phenomenaState = phenResult.nextState;
 
@@ -951,8 +1066,8 @@ export function updateSimulation(
     };
   }
 
-  // Smooth thrust visual level
-  const targetThrust = inputMag;
+  // Smooth thrust visual level (0 while docked)
+  const targetThrust = isDocked ? 0 : inputMag;
   const thrustLevel =
     state.ship.thrustLevel +
     (targetThrust - state.ship.thrustLevel) * Math.min(1, dt * 14);
@@ -966,12 +1081,21 @@ export function updateSimulation(
     warpFlashDirection = null;
   }
 
-  // Pronounced smooth Cruise Zoom-Out to heighten sense of massive scale and speed
-  const cruiseSpeedRatio = Math.min(1, speed / CRUISE_MAX_SPEED);
-  const maneuverSpeedRatio = Math.min(1, speed / MANEUVER_MAX_SPEED);
+  // Pronounced smooth Cruise Zoom-Out scaled dynamically to the active hull's speed envelope
+  const cruiseSpeedRatio = Math.min(1, speed / Math.max(1, activeSpec.cruiseMaxSpeed));
+  const maneuverSpeedRatio = Math.min(
+    1,
+    speed / Math.max(1, activeSpec.maneuverMaxSpeed),
+  );
+  const cruiseZoomFloor =
+    activeSpec.hullType === 'HEAVY_CRUISER'
+      ? 0.48
+      : activeSpec.hullType === 'AEGIS_CARTOGRAPHER'
+        ? 0.5
+        : 0.54;
   const targetZoom = cruiseActive
-    ? 0.68 - cruiseSpeedRatio * 0.14 // eases smoothly down to ~0.54 at full supercruise
-    : 1.0 - maneuverSpeedRatio * 0.06; // eases gently back to 1.0 when Cruise turns off
+    ? 0.68 - cruiseSpeedRatio * (0.68 - cruiseZoomFloor)
+    : 1.0 - maneuverSpeedRatio * 0.06;
   const zoomRate = cruiseActive ? 2.4 : 3.2;
   const cameraZoom =
     state.cameraZoom +
@@ -992,32 +1116,47 @@ export function updateSimulation(
         maxLife: p.maxLife,
         size: p.size,
         cruise: p.cruise,
+        tint: p.tint,
       });
     }
   }
 
   let particleAccumulator = state.particleAccumulator;
   if (thrustLevel > 0.12 && dt > 0) {
-    const spawnRate = cruiseActive ? 46 : 28;
+    const ports = activeSpec.thrusterPorts;
+    const portCount = Math.max(1, ports.length);
+    const spawnRate = (cruiseActive ? 42 : 26) * (0.75 + portCount * 0.25);
     particleAccumulator += dt * spawnRate * thrustLevel;
     const cosA = Math.cos(angle);
     const sinA = Math.sin(angle);
+    const particleTint: 'CYAN' | 'AMBER' | 'EMERALD' =
+      activeSpec.plumeStyle === 'EMERALD_TRIPLE'
+        ? 'EMERALD'
+        : cruiseActive || activeSpec.plumeStyle === 'CYAN_TWIN'
+          ? 'CYAN'
+          : 'AMBER';
     while (particleAccumulator >= 1) {
       particleAccumulator -= 1;
-      const jitter = Math.sin(worldTime * 97.3 + particles.length * 1.7) * 0.24;
+      const port = ports[particles.length % portCount];
+      const px = x + cosA * port.x - sinA * port.y;
+      const py = y + sinA * port.x + cosA * port.y;
+      const jitter = Math.sin(worldTime * 97.3 + particles.length * 1.7) * 0.18;
       const exhaustSpeed =
-        (cruiseActive ? 420 : 210) * (0.8 + thrustLevel * 0.4);
+        (cruiseActive ? 430 : 220) *
+        port.lengthScale *
+        (0.8 + thrustLevel * 0.4);
       const backAngle = angle + Math.PI + jitter;
-      const maxLife = cruiseActive ? 0.52 : 0.36;
+      const maxLife = cruiseActive ? 0.5 : 0.34;
       particles.push({
-        x: x - cosA * 18,
-        y: y - sinA * 18,
+        x: px,
+        y: py,
         vx: vx * 0.25 + Math.cos(backAngle) * exhaustSpeed,
         vy: vy * 0.25 + Math.sin(backAngle) * exhaustSpeed,
         life: maxLife,
         maxLife,
-        size: cruiseActive ? 5.2 : 3.4,
+        size: (cruiseActive ? 5.0 : 3.4) * port.widthScale,
         cruise: cruiseActive,
+        tint: particleTint,
       });
       if (particles.length > MAX_PARTICLES) {
         particles = particles.slice(particles.length - MAX_PARTICLES);
@@ -1066,6 +1205,9 @@ export function updateSimulation(
     activeWaypoint = null;
     orbitSyncPlanetId = null;
     orbitSyncPlanetName = null;
+    isDocked = false;
+    dockedStationName = null;
+    dockingCooldown = 0;
 
     const { nextDiscovery, nextSectors, newlyDiscovered } =
       applySectorDiscovery(
@@ -1132,7 +1274,9 @@ export function updateSimulation(
     worldTime,
     currentGridX,
     currentGridY,
+    hangarShips,
     activeWaypoint,
+    lastDockingEvent,
     sectors,
     discovery,
     bioSightings,
@@ -1169,6 +1313,9 @@ export function updateSimulation(
       thermalHeat: exitDir && activeWaypoint === null ? 0 : thermalHeat,
       orbitSyncPlanetId,
       orbitSyncPlanetName,
+      isDocked,
+      dockedStationName,
+      dockingCooldown,
     },
   };
 }

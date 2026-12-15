@@ -9,18 +9,25 @@ import {
   LiveCometState,
   MantaEntity,
   NavigationWaypoint,
+  OrbitalOutpostData,
   PlanetData,
   SectorData,
   SectorEcologyState,
   SectorPhenomenaState,
   SectorPhenomenonData,
+  ShipHullType,
+  ShipSpec,
   SolarFlareEvent,
   StarData,
   SwarmerClusterEntity,
   UniverseState,
   Vec2,
 } from '../types/universe';
-import { getCurrentSector, getDiscoveryState } from '../simulation/engine';
+import {
+  DOCKING_MAX_REL_SPEED,
+  getCurrentSector,
+  getDiscoveryState,
+} from '../simulation/engine';
 import {
   distanceToHexEdge,
   getHexApothem,
@@ -32,22 +39,40 @@ import {
   isPointInHex,
 } from '../simulation/hexMath';
 import { hashStringToSeed, SeededRng } from '../simulation/prng';
+import { getActiveShipSpec } from '../simulation/ships';
 import {
   formatStarClassification,
   getAsteroidTransform,
   getMoonPosition,
+  getOutpostPosition,
+  getOutpostRelativeVelocity,
   getPhenomenonPosition,
   getPlanetPosition,
+  getSectorOutpost,
   getStarPosition,
   resolveWaypointTarget,
   sectorKey,
 } from '../simulation/worldGen';
+import { getHeavyCruiserSprite } from '../assets/heavyCruiserSprite';
 
 export interface RenderOptions {
-  /** When true, smoothly pans the camera around the starting system for the Title Screen. */
+  /** When true, runs in cinematic Title Showcase Mode (shorthand for titleShowcaseBlend = 1). */
   titleScreenMode?: boolean;
+  /**
+   * Continuous showcase blend factor in [0..1]:
+   * 1 = full Title Showcase Mode (planet-tracking lower-viewport framing, no grids/orbits/labels/HUD),
+   * (0..1) = smooth glide transition into active flight,
+   * 0 = active flight camera.
+   */
+  titleShowcaseBlend?: number;
   /** Safe top inset in CSS pixels. */
   topHudHeight?: number;
+  /** When false, omits background coordinate grid lines and hexagonal sector perimeter guide lines. */
+  showGridGuides?: boolean;
+  /** When false, omits circular/elliptical orbital path rings around stars, planets, moons, outposts, and comets. */
+  showOrbitalPaths?: boolean;
+  /** When false, omits the 6 directional hex-sector perimeter chevrons and neighbor distance/signature labels. */
+  showEdgeIndicators?: boolean;
 }
 
 interface ParallaxStar {
@@ -1209,6 +1234,10 @@ function drawStars(
     }
 
     // Project label screen coordinates to avoid colliding with top North edge indicator
+    if (!showEdgeAvoidance) {
+      continue;
+    }
+
     const labelOffset =
       star.objectKind === 'BLACK_HOLE' ? star.radius * 1.45 : star.radius;
     const labelWorldY = pos.y + labelOffset + 18 / zoom;
@@ -1216,20 +1245,18 @@ function drawStars(
     const labelScreenY = cssHeight * 0.5 + (labelWorldY - camY) * zoom;
     const starCenterScreenY = cssHeight * 0.5 + (pos.y - camY) * zoom;
 
-    if (showEdgeAvoidance) {
-      const inTopCenterBand =
-        labelScreenY < topEdgeSafeY &&
-        Math.abs(labelScreenX - cssWidth * 0.5) < 165;
-      const starAboveScreen = starCenterScreenY < topEdgeSafeY * 0.45;
-      if (inTopCenterBand || starAboveScreen) {
-        continue;
-      }
-      if (
-        labelScreenY > cssHeight - 76 &&
-        Math.abs(labelScreenX - cssWidth * 0.5) < 150
-      ) {
-        continue;
-      }
+    const inTopCenterBand =
+      labelScreenY < topEdgeSafeY &&
+      Math.abs(labelScreenX - cssWidth * 0.5) < 165;
+    const starAboveScreen = starCenterScreenY < topEdgeSafeY * 0.45;
+    if (inTopCenterBand || starAboveScreen) {
+      continue;
+    }
+    if (
+      labelScreenY > cssHeight - 76 &&
+      Math.abs(labelScreenX - cssWidth * 0.5) < 150
+    ) {
+      continue;
     }
 
     ctx.fillStyle = 'rgba(226, 232, 240, 0.74)';
@@ -1329,6 +1356,7 @@ function drawPlanetsAndMoons(
   cssHeight: number,
   topEdgeSafeY: number,
   showEdgeAvoidance: boolean,
+  showOrbitalPaths: boolean,
 ): void {
   for (const planet of planets) {
     const pos = getPlanetPosition(planet, worldTime);
@@ -1352,7 +1380,7 @@ function drawPlanetsAndMoons(
     }
 
     // Moon orbit paths
-    if (planet.moons.length > 0) {
+    if (showOrbitalPaths && planet.moons.length > 0) {
       ctx.strokeStyle = 'rgba(148, 163, 184, 0.14)';
       ctx.lineWidth = 1 / zoom;
       for (const moon of planet.moons) {
@@ -1704,12 +1732,11 @@ function drawPlanetsAndMoons(
 
     // Quiet planet label when within sensor view distance and clear of top edge indicator
     const distToShip = Math.hypot(pos.x - shipX, pos.y - shipY);
-    if (distToShip < 2800) {
+    if (showEdgeAvoidance && distToShip < 2800) {
       const labelWorldY = pos.y + r + 14 / zoom;
       const labelScreenX = cssWidth * 0.5 + (pos.x - camX) * zoom;
       const labelScreenY = cssHeight * 0.5 + (labelWorldY - camY) * zoom;
       const blockedByTopEdge =
-        showEdgeAvoidance &&
         labelScreenY < topEdgeSafeY &&
         Math.abs(labelScreenX - cssWidth * 0.5) < 150;
       if (!blockedByTopEdge) {
@@ -1845,23 +1872,934 @@ function drawDeepSpacePois(
     }
 
     // Label beneath natural POI (avoid top edge band)
-    const labelWorldY =
-      poi.y + (poi.kind === 'DENSE_NEBULA_POCKET' ? poi.radius * 0.75 : poi.radius) + 20 / zoom;
-    const labelScreenX = cssWidth * 0.5 + (poi.x - camX) * zoom;
-    const labelScreenY = cssHeight * 0.5 + (labelWorldY - camY) * zoom;
-    const blockedByTopEdge =
-      showEdgeAvoidance &&
-      labelScreenY < topEdgeSafeY &&
-      Math.abs(labelScreenX - cssWidth * 0.5) < 150;
+    if (showEdgeAvoidance) {
+      const labelWorldY =
+        poi.y + (poi.kind === 'DENSE_NEBULA_POCKET' ? poi.radius * 0.75 : poi.radius) + 20 / zoom;
+      const labelScreenX = cssWidth * 0.5 + (poi.x - camX) * zoom;
+      const labelScreenY = cssHeight * 0.5 + (labelWorldY - camY) * zoom;
+      const blockedByTopEdge =
+        labelScreenY < topEdgeSafeY &&
+        Math.abs(labelScreenX - cssWidth * 0.5) < 150;
 
-    if (!blockedByTopEdge) {
-      ctx.fillStyle = 'rgba(203, 213, 225, 0.72)';
-      ctx.font = `500 ${11 / zoom}px "IBM Plex Mono", monospace`;
-      ctx.textAlign = 'center';
-      ctx.textBaseline = 'top';
-      ctx.fillText(poi.name, poi.x, labelWorldY);
+      if (!blockedByTopEdge) {
+        ctx.fillStyle = 'rgba(203, 213, 225, 0.72)';
+        ctx.font = `500 ${11 / zoom}px "IBM Plex Mono", monospace`;
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'top';
+        ctx.fillText(poi.name, poi.x, labelWorldY);
+      }
     }
   }
+}
+
+function drawOrbitalOutpost(
+  ctx: CanvasRenderingContext2D,
+  outpost: OrbitalOutpostData,
+  hostPlanet: PlanetData,
+  primaryStarPos: Vec2,
+  state: UniverseState,
+  zoom: number,
+  camX: number,
+  camY: number,
+  cssWidth: number,
+  cssHeight: number,
+  topEdgeSafeY: number,
+  showEdgeAvoidance: boolean,
+  showOrbitalPaths: boolean,
+): void {
+  const { worldTime, ship } = state;
+  const planetPos = getPlanetPosition(hostPlanet, worldTime);
+  const pos = getOutpostPosition(outpost, hostPlanet, worldTime);
+
+  // Subtle station orbit path around host planet
+  if (showOrbitalPaths) {
+    ctx.save();
+    ctx.setLineDash([7 / zoom, 10 / zoom]);
+    ctx.strokeStyle = 'rgba(56, 189, 248, 0.22)';
+    ctx.lineWidth = 1.1 / zoom;
+    ctx.beginPath();
+    ctx.arc(planetPos.x, planetPos.y, outpost.orbitRadius, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  // Cull station body if far off-screen
+  const cullHalfW = cssWidth / (2 * zoom) + outpost.dockingRingRadius + 160;
+  const cullHalfH = cssHeight / (2 * zoom) + outpost.dockingRingRadius + 160;
+  if (
+    Math.abs(pos.x - camX) > cullHalfW ||
+    Math.abs(pos.y - camY) > cullHalfH
+  ) {
+    return;
+  }
+
+  const distToShip = Math.hypot(ship.x - pos.x, ship.y - pos.y);
+  const inDockingRing = !showEdgeAvoidance ? false : distToShip <= outpost.dockingRingRadius;
+  const outpostRelVel = getOutpostRelativeVelocity(outpost, worldTime);
+  const relSpeedToStation = Math.hypot(
+    ship.vx - outpostRelVel.x,
+    ship.vy - outpostRelVel.y,
+  );
+  const approachReady =
+    inDockingRing && !ship.cruiseActive && relSpeedToStation < DOCKING_MAX_REL_SPEED;
+
+  const angleToStar = Math.atan2(
+    primaryStarPos.y - pos.y,
+    primaryStarPos.x - pos.x,
+  );
+  const stationRot = worldTime * 0.16;
+  const ringR = outpost.dockingRingRadius;
+  const r = outpost.stationRadius;
+
+  // 1. Faint circular Docking Ring (220 u radius) with dynamic approach/docked feedback
+  ctx.save();
+  ctx.translate(pos.x, pos.y);
+
+  if (showEdgeAvoidance) {
+    const ringStroke = ship.isDocked
+      ? 'rgba(52, 211, 153, 0.44)'
+      : approachReady
+        ? 'rgba(56, 189, 248, 0.42)'
+        : inDockingRing
+          ? 'rgba(251, 191, 36, 0.34)'
+          : 'rgba(148, 163, 184, 0.19)';
+
+    ctx.setLineDash([14 / zoom, 12 / zoom]);
+    ctx.lineDashOffset = -worldTime * 14;
+    ctx.strokeStyle = ringStroke;
+    ctx.lineWidth = (ship.isDocked ? 1.8 : 1.35) / zoom;
+    ctx.beginPath();
+    ctx.arc(0, 0, ringR, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.setLineDash([]);
+
+    // Subtle 4-quadrant alignment chevrons on the docking perimeter
+    const tickColor = ship.isDocked
+      ? 'rgba(52, 211, 153, 0.62)'
+      : approachReady
+        ? 'rgba(56, 189, 248, 0.56)'
+        : 'rgba(148, 163, 184, 0.28)';
+    ctx.strokeStyle = tickColor;
+    ctx.lineWidth = 1.4 / zoom;
+    const tickAngleOffset = worldTime * 0.045;
+    for (let i = 0; i < 4; i++) {
+      const a = tickAngleOffset + (i * Math.PI) / 2;
+      const ca = Math.cos(a);
+      const sa = Math.sin(a);
+      ctx.beginPath();
+      ctx.moveTo(ca * (ringR - 9), sa * (ringR - 9));
+      ctx.lineTo(ca * (ringR + 6), sa * (ringR + 6));
+      ctx.stroke();
+    }
+  }
+
+  // Subtle ambient cyan station transponder glow
+  const glowGrad = ctx.createRadialGradient(0, 0, r * 0.15, 0, 0, r * 2.4);
+  glowGrad.addColorStop(
+    0,
+    ship.isDocked ? 'rgba(52, 211, 153, 0.22)' : 'rgba(56, 189, 248, 0.16)',
+  );
+  glowGrad.addColorStop(0.55, 'rgba(56, 189, 248, 0.05)');
+  glowGrad.addColorStop(1, 'rgba(5, 8, 17, 0)');
+  ctx.fillStyle = glowGrad;
+  ctx.beginPath();
+  ctx.arc(0, 0, r * 2.4, 0, Math.PI * 2);
+  ctx.fill();
+
+  // 2. Crisp Modular Geometric Frontier Outpost (slowly rotating)
+  ctx.save();
+  ctx.rotate(stationRot);
+
+  // Local starlight direction vector for sunlit / shadow shading
+  const localStarAngle = angleToStar - stationRot;
+  const lightX = Math.cos(localStarAngle);
+  const lightY = Math.sin(localStarAngle);
+
+  // Dual symmetric solar-radiator wing arrays
+  const wingLen = r * 1.48;
+  const wingHalfW = r * 0.23;
+  for (const dir of [-1, 1]) {
+    // Structural truss boom
+    ctx.strokeStyle = '#64748B';
+    ctx.lineWidth = 2.4;
+    ctx.beginPath();
+    ctx.moveTo(dir * r * 0.45, 0);
+    ctx.lineTo(dir * wingLen, 0);
+    ctx.stroke();
+
+    // Paired solar photovoltaic wings (upper & lower flank)
+    const xStart = dir * r * 0.68;
+    const xEnd = dir * (wingLen - 2);
+    const panelX = Math.min(xStart, xEnd);
+    const panelW = Math.abs(xEnd - xStart);
+
+    // Directional solar panel sheen based on star angle
+    const sunAlign = Math.max(0, Math.min(1, 0.5 + dir * lightX * 0.45));
+    const panelGrad = ctx.createLinearGradient(panelX, -wingHalfW, panelX + panelW, wingHalfW);
+    panelGrad.addColorStop(
+      0,
+      sunAlign > 0.5 ? '#1D4ED8' : '#1E3A8A',
+    );
+    panelGrad.addColorStop(
+      0.55,
+      sunAlign > 0.5 ? '#0369A1' : '#0F2544',
+    );
+    panelGrad.addColorStop(1, '#0A162B');
+
+    ctx.fillStyle = panelGrad;
+    ctx.strokeStyle = 'rgba(125, 211, 252, 0.48)';
+    ctx.lineWidth = 1;
+    ctx.fillRect(panelX, -wingHalfW, panelW, wingHalfW * 2);
+    ctx.strokeRect(panelX, -wingHalfW, panelW, wingHalfW * 2);
+
+    // Fine photovoltaic cell grid subdivisions
+    ctx.strokeStyle = 'rgba(186, 230, 253, 0.22)';
+    ctx.lineWidth = 0.7;
+    ctx.beginPath();
+    ctx.moveTo(panelX, 0);
+    ctx.lineTo(panelX + panelW, 0);
+    for (let s = 1; s <= 3; s++) {
+      const gx = panelX + (panelW * s) / 4;
+      ctx.moveTo(gx, -wingHalfW);
+      ctx.lineTo(gx, wingHalfW);
+    }
+    ctx.stroke();
+  }
+
+  // Outer octagonal habitat/docking truss ring
+  const outerRingR = r * 0.72;
+  ctx.beginPath();
+  for (let i = 0; i < 8; i++) {
+    const a = (i * Math.PI) / 4 + Math.PI / 8;
+    const ox = Math.cos(a) * outerRingR;
+    const oy = Math.sin(a) * outerRingR;
+    if (i === 0) ctx.moveTo(ox, oy);
+    else ctx.lineTo(ox, oy);
+  }
+  ctx.closePath();
+  ctx.strokeStyle = '#94A3B8';
+  ctx.lineWidth = 5.5;
+  ctx.stroke();
+
+  // Sunlit vs shadow rim overlay on the octagonal ring
+  const ringShade = ctx.createLinearGradient(
+    lightX * outerRingR,
+    lightY * outerRingR,
+    -lightX * outerRingR,
+    -lightY * outerRingR,
+  );
+  ringShade.addColorStop(0, '#F1F5F9');
+  ringShade.addColorStop(0.48, '#94A3B8');
+  ringShade.addColorStop(1, '#1E293B');
+  ctx.strokeStyle = ringShade;
+  ctx.lineWidth = 3.2;
+  ctx.stroke();
+
+  // 4 orthogonal radial docking spokes + modular habitat bays
+  for (let i = 0; i < 4; i++) {
+    const a = (i * Math.PI) / 2;
+    const ca = Math.cos(a);
+    const sa = Math.sin(a);
+
+    ctx.strokeStyle = '#64748B';
+    ctx.lineWidth = 3.4;
+    ctx.beginPath();
+    ctx.moveTo(ca * r * 0.25, sa * r * 0.25);
+    ctx.lineTo(ca * outerRingR, sa * outerRingR);
+    ctx.stroke();
+
+    // Modular docking / habitat pod on cardinal vertices (top/bottom have larger berth pods)
+    const podDist = i % 2 === 1 ? r * 0.78 : r * 0.64;
+    const podW = i % 2 === 1 ? 13 : 10;
+    const podH = i % 2 === 1 ? 9 : 8;
+    const podLit = ca * lightX + sa * lightY;
+
+    ctx.save();
+    ctx.translate(ca * podDist, sa * podDist);
+    ctx.rotate(a);
+    ctx.fillStyle = podLit > 0.15 ? '#E2E8F0' : podLit > -0.25 ? '#94A3B8' : '#334155';
+    ctx.strokeStyle = '#0F172A';
+    ctx.lineWidth = 1;
+    ctx.fillRect(-podW * 0.5, -podH * 0.5, podW, podH);
+    ctx.strokeRect(-podW * 0.5, -podH * 0.5, podW, podH);
+
+    // Subtle illuminated viewport slit
+    ctx.fillStyle = ship.isDocked ? '#6EE7B7' : '#7DD3FC';
+    ctx.fillRect(-podW * 0.2, -1.2, podW * 0.4, 2.4);
+    ctx.restore();
+  }
+
+  // Central octagonal command & docking core with directional sunlit/shadow gradient
+  const coreR = r * 0.34;
+  const coreGrad = ctx.createRadialGradient(
+    lightX * coreR * 0.48,
+    lightY * coreR * 0.48,
+    coreR * 0.1,
+    0,
+    0,
+    coreR * 1.15,
+  );
+  coreGrad.addColorStop(0, '#F8FAFC');
+  coreGrad.addColorStop(0.55, '#94A3B8');
+  coreGrad.addColorStop(1, '#1E293B');
+
+  ctx.fillStyle = coreGrad;
+  ctx.beginPath();
+  for (let i = 0; i < 8; i++) {
+    const a = (i * Math.PI) / 4 + Math.PI / 8;
+    const cx = Math.cos(a) * coreR;
+    const cy = Math.sin(a) * coreR;
+    if (i === 0) ctx.moveTo(cx, cy);
+    else ctx.lineTo(cx, cy);
+  }
+  ctx.closePath();
+  ctx.fill();
+  ctx.strokeStyle = '#0F172A';
+  ctx.lineWidth = 1.25;
+  ctx.stroke();
+
+  // Central docking beacon eye
+  const corePulse = 0.72 + Math.sin(worldTime * 3.2) * 0.28;
+  ctx.fillStyle = ship.isDocked
+    ? `rgba(52, 211, 153, ${corePulse.toFixed(3)})`
+    : `rgba(56, 189, 248, ${corePulse.toFixed(3)})`;
+  ctx.beginPath();
+  ctx.arc(0, 0, coreR * 0.36, 0, Math.PI * 2);
+  ctx.fill();
+
+  // 4 Subtle alternating navigation strobe lights on wingtips & cardinal bays
+  const strobePhase = worldTime * 2.4;
+  const strobeA = Math.pow(Math.max(0, Math.sin(strobePhase)), 6);
+  const strobeB = Math.pow(Math.max(0, Math.sin(strobePhase + Math.PI)), 6);
+
+  const strobes: { x: number; y: number; color: string; glow: string; intensity: number }[] = [
+    { x: wingLen + 1, y: 0, color: '#38BDF8', glow: 'rgba(56, 189, 248, ', intensity: strobeA },
+    { x: -wingLen - 1, y: 0, color: '#38BDF8', glow: 'rgba(56, 189, 248, ', intensity: strobeA },
+    { x: 0, y: -r * 0.9, color: '#FBBF24', glow: 'rgba(251, 191, 36, ', intensity: strobeB },
+    { x: 0, y: r * 0.9, color: '#34D399', glow: 'rgba(52, 211, 153, ', intensity: strobeB },
+  ];
+
+  for (const st of strobes) {
+    const a = 0.28 + st.intensity * 0.72;
+    if (st.intensity > 0.12) {
+      const sg = ctx.createRadialGradient(st.x, st.y, 0.5, st.x, st.y, 9 + st.intensity * 6);
+      sg.addColorStop(0, `${st.glow}${(st.intensity * 0.78).toFixed(3)})`);
+      sg.addColorStop(1, `${st.glow}0)`);
+      ctx.fillStyle = sg;
+      ctx.beginPath();
+      ctx.arc(st.x, st.y, 9 + st.intensity * 6, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.globalAlpha = a;
+    ctx.fillStyle = st.color;
+    ctx.beginPath();
+    ctx.arc(st.x, st.y, 2.1, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  ctx.globalAlpha = 1;
+
+  ctx.restore(); // end stationRot
+  ctx.restore(); // end outpost pos translate
+
+  // 3. Subtle station-keeping lock beam & bracket when ship is docked
+  if (ship.isDocked) {
+    ctx.save();
+    ctx.setLineDash([5 / zoom, 6 / zoom]);
+    ctx.lineDashOffset = -worldTime * 22;
+    ctx.strokeStyle = 'rgba(52, 211, 153, 0.36)';
+    ctx.lineWidth = 1.4 / zoom;
+    ctx.beginPath();
+    ctx.moveTo(pos.x, pos.y);
+    ctx.lineTo(ship.x, ship.y);
+    ctx.stroke();
+    ctx.setLineDash([]);
+
+    // Crisp docking lock ring around player hull
+    ctx.strokeStyle = 'rgba(52, 211, 153, 0.58)';
+    ctx.lineWidth = 1.4 / zoom;
+    ctx.beginPath();
+    ctx.arc(ship.x, ship.y, 31, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  // 4. Crisp Station Nameplate (respecting top/bottom HUD edge clearance)
+  if (!showEdgeAvoidance) {
+    return;
+  }
+
+  const labelWorldY = pos.y + r * 1.25 + 16 / zoom;
+  const labelScreenX = cssWidth * 0.5 + (pos.x - camX) * zoom;
+  const labelScreenY = cssHeight * 0.5 + (labelWorldY - camY) * zoom;
+  const blockedByEdge =
+    (labelScreenY < topEdgeSafeY && Math.abs(labelScreenX - cssWidth * 0.5) < 165) ||
+    (labelScreenY > cssHeight - 76 && Math.abs(labelScreenX - cssWidth * 0.5) < 165);
+
+  if (!blockedByEdge) {
+    ctx.save();
+    ctx.fillStyle = ship.isDocked
+      ? 'rgba(110, 231, 183, 0.92)'
+      : 'rgba(253, 224, 71, 0.86)';
+    ctx.font = `600 ${10.5 / zoom}px "IBM Plex Mono", monospace`;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'top';
+    ctx.fillText(outpost.stationName.toUpperCase(), pos.x, labelWorldY);
+
+    if (inDockingRing && !ship.isDocked) {
+      ctx.fillStyle = approachReady
+        ? 'rgba(125, 211, 252, 0.85)'
+        : 'rgba(251, 191, 36, 0.82)';
+      ctx.font = `500 ${9.5 / zoom}px "IBM Plex Mono", monospace`;
+      const hint = ship.cruiseActive
+        ? 'DISENGAGE CRUISE TO DOCK'
+        : relSpeedToStation >= DOCKING_MAX_REL_SPEED
+          ? 'REDUCE SPEED (< 45 U/S) TO DOCK'
+          : 'RELEASE THRUST FOR STATION-KEEPING';
+      ctx.fillText(hint, pos.x, labelWorldY + 13 / zoom);
+    }
+    ctx.restore();
+  }
+}
+
+/**
+ * Draws a crisp hull-matched miniature vector silhouette centered at (0, 0) pointing along +X.
+ * Used by both the corner Minimap Radar and the System Map so the active craft reads consistently.
+ */
+export function drawShipHullMiniSilhouette(
+  ctx: CanvasRenderingContext2D,
+  hullType: ShipHullType,
+  scale: number,
+  fillColor: string,
+  strokeColor?: string,
+): void {
+  ctx.save();
+  ctx.scale(scale, scale);
+  ctx.fillStyle = fillColor;
+  ctx.beginPath();
+  if (hullType === 'VANGUARD_DART') {
+    // Forward-swept delta interceptor
+    ctx.moveTo(6.2, 0);
+    ctx.lineTo(1.2, -2.2);
+    ctx.lineTo(3.4, -4.4);
+    ctx.lineTo(-1.2, -4.6);
+    ctx.lineTo(-4.4, -2.2);
+    ctx.lineTo(-3.2, 0);
+    ctx.lineTo(-4.4, 2.2);
+    ctx.lineTo(-1.2, 4.6);
+    ctx.lineTo(3.4, 4.4);
+    ctx.lineTo(1.2, 2.2);
+  } else if (hullType === 'AEGIS_CARTOGRAPHER') {
+    // Broad multi-wing deep-space survey hull
+    ctx.moveTo(5.6, 0);
+    ctx.lineTo(3.0, -2.1);
+    ctx.lineTo(0.8, -5.6);
+    ctx.lineTo(-2.6, -5.6);
+    ctx.lineTo(-2.2, -3.2);
+    ctx.lineTo(-4.8, -3.8);
+    ctx.lineTo(-4.4, 3.8);
+    ctx.lineTo(-2.2, 3.2);
+    ctx.lineTo(-2.6, 5.6);
+    ctx.lineTo(0.8, 5.6);
+    ctx.lineTo(3.0, 2.1);
+  } else if (hullType === 'HEAVY_CRUISER') {
+    // Void Sovereign / Valkyrie Heavy Cruiser — crescent-winged obsidian warship silhouette
+    ctx.moveTo(7.0, 0);
+    ctx.lineTo(3.8, -1.8);
+    ctx.lineTo(1.2, -2.5);
+    ctx.lineTo(3.1, -4.4);
+    ctx.lineTo(0.2, -5.8);
+    ctx.lineTo(-3.4, -5.4);
+    ctx.lineTo(-5.8, -3.2);
+    ctx.lineTo(-4.8, -1.9);
+    ctx.lineTo(-6.2, 0);
+    ctx.lineTo(-4.8, 1.9);
+    ctx.lineTo(-5.8, 3.2);
+    ctx.lineTo(-3.4, 5.4);
+    ctx.lineTo(0.2, 5.8);
+    ctx.lineTo(3.1, 4.4);
+    ctx.lineTo(1.2, 2.5);
+    ctx.lineTo(3.8, 1.8);
+  } else {
+    // Helios Surveyor — twin-nacelle exploration frame
+    ctx.moveTo(5.8, 0);
+    ctx.lineTo(1.4, -2.1);
+    ctx.lineTo(-1.2, -4.6);
+    ctx.lineTo(-4.6, -4.6);
+    ctx.lineTo(-3.6, -1.8);
+    ctx.lineTo(-2.2, 0);
+    ctx.lineTo(-3.6, 1.8);
+    ctx.lineTo(-4.6, 4.6);
+    ctx.lineTo(-1.2, 4.6);
+    ctx.lineTo(1.4, 2.1);
+  }
+  ctx.closePath();
+  ctx.fill();
+  if (strokeColor) {
+    ctx.strokeStyle = strokeColor;
+    ctx.lineWidth = 0.85 / Math.max(0.5, scale);
+    ctx.stroke();
+  }
+  if (hullType === 'HEAVY_CRUISER') {
+    // Distinctive emerald dorsal core gem & stern thruster highlight
+    ctx.fillStyle = '#4ADE80';
+    ctx.beginPath();
+    ctx.moveTo(4.4, 0);
+    ctx.lineTo(2.4, -0.95);
+    ctx.lineTo(0.9, 0);
+    ctx.lineTo(2.4, 0.95);
+    ctx.closePath();
+    ctx.fill();
+  }
+  ctx.restore();
+}
+
+function drawThrusterPlumeAtPort(
+  ctx: CanvasRenderingContext2D,
+  portX: number,
+  portY: number,
+  plumeLen: number,
+  plumeHalfW: number,
+  plumeTone: 'CYAN' | 'AMBER' | 'EMERALD',
+): void {
+  const grad = ctx.createLinearGradient(portX, portY, portX - plumeLen, portY);
+  if (plumeTone === 'EMERALD') {
+    grad.addColorStop(0, 'rgba(236, 253, 245, 0.98)');
+    grad.addColorStop(0.24, 'rgba(74, 222, 128, 0.92)');
+    grad.addColorStop(0.62, 'rgba(34, 197, 94, 0.44)');
+    grad.addColorStop(1, 'rgba(34, 197, 94, 0)');
+  } else if (plumeTone === 'CYAN') {
+    grad.addColorStop(0, 'rgba(224, 242, 254, 0.96)');
+    grad.addColorStop(0.32, 'rgba(34, 211, 238, 0.78)');
+    grad.addColorStop(0.7, 'rgba(14, 165, 233, 0.28)');
+    grad.addColorStop(1, 'rgba(14, 165, 233, 0)');
+  } else {
+    grad.addColorStop(0, 'rgba(254, 249, 195, 0.95)');
+    grad.addColorStop(0.38, 'rgba(245, 158, 11, 0.74)');
+    grad.addColorStop(0.72, 'rgba(234, 88, 12, 0.28)');
+    grad.addColorStop(1, 'rgba(234, 88, 12, 0)');
+  }
+
+  ctx.fillStyle = grad;
+  ctx.beginPath();
+  ctx.moveTo(portX + 1, portY - plumeHalfW);
+  ctx.lineTo(portX - plumeLen, portY);
+  ctx.lineTo(portX + 1, portY + plumeHalfW);
+  ctx.closePath();
+  ctx.fill();
+
+  ctx.fillStyle = plumeTone === 'EMERALD' ? '#ECFDF5' : '#FFFFFF';
+  ctx.beginPath();
+  ctx.moveTo(portX + 1, portY - plumeHalfW * 0.42);
+  ctx.lineTo(portX - plumeLen * 0.48, portY);
+  ctx.lineTo(portX + 1, portY + plumeHalfW * 0.42);
+  ctx.closePath();
+  ctx.fill();
+}
+
+function drawHullVectorGeometry(
+  ctx: CanvasRenderingContext2D,
+  spec: ShipSpec,
+  cruiseActive: boolean,
+  worldTime: number,
+): void {
+  if (spec.hullType === 'VANGUARD_DART') {
+    // VANGUARD DART: Sleek forward-swept delta interceptor with crisp cyan class accents
+    // Main titanium-ceramic delta fuselage & forward-swept wings
+    ctx.fillStyle = '#E2E8F0';
+    ctx.beginPath();
+    ctx.moveTo(25, 0);
+    ctx.lineTo(7, -5.5);
+    ctx.lineTo(13, -15.5);
+    ctx.lineTo(4, -17);
+    ctx.lineTo(-10, -10.5);
+    ctx.lineTo(-13.5, -8.8);
+    ctx.lineTo(-13.5, -3.4);
+    ctx.lineTo(-8.5, 0);
+    ctx.lineTo(-13.5, 3.4);
+    ctx.lineTo(-13.5, 8.8);
+    ctx.lineTo(-10, 10.5);
+    ctx.lineTo(4, 17);
+    ctx.lineTo(13, 15.5);
+    ctx.lineTo(7, 5.5);
+    ctx.closePath();
+    ctx.fill();
+
+    // Starboard shadow half for aerospace 3D form
+    ctx.fillStyle = '#94A3B8';
+    ctx.beginPath();
+    ctx.moveTo(25, 0);
+    ctx.lineTo(7, 5.5);
+    ctx.lineTo(13, 15.5);
+    ctx.lineTo(4, 17);
+    ctx.lineTo(-10, 10.5);
+    ctx.lineTo(-13.5, 8.8);
+    ctx.lineTo(-13.5, 3.4);
+    ctx.lineTo(-8.5, 0);
+    ctx.closePath();
+    ctx.fill();
+
+    // Crisp outer silhouette stroke
+    ctx.strokeStyle = '#0F172A';
+    ctx.lineWidth = 1.2;
+    ctx.beginPath();
+    ctx.moveTo(25, 0);
+    ctx.lineTo(7, -5.5);
+    ctx.lineTo(13, -15.5);
+    ctx.lineTo(4, -17);
+    ctx.lineTo(-10, -10.5);
+    ctx.lineTo(-13.5, -8.8);
+    ctx.lineTo(-13.5, -3.4);
+    ctx.lineTo(-8.5, 0);
+    ctx.lineTo(-13.5, 3.4);
+    ctx.lineTo(-13.5, 8.8);
+    ctx.lineTo(-10, 10.5);
+    ctx.lineTo(4, 17);
+    ctx.lineTo(13, 15.5);
+    ctx.lineTo(7, 5.5);
+    ctx.closePath();
+    ctx.stroke();
+
+    // Forward-swept cyan recon leading-edge accent trim
+    ctx.strokeStyle = cruiseActive ? '#67E8F9' : spec.accentColor;
+    ctx.lineWidth = 1.6;
+    ctx.beginPath();
+    ctx.moveTo(5.5, -15.2);
+    ctx.lineTo(11.2, -14.2);
+    ctx.lineTo(4.2, -7.2);
+    ctx.moveTo(5.5, 15.2);
+    ctx.lineTo(11.2, 14.2);
+    ctx.lineTo(4.2, 7.2);
+    ctx.stroke();
+
+    // Narrow twin rear thruster housings
+    ctx.fillStyle = '#334155';
+    ctx.fillRect(-13.6, -8.1, 3.6, 3.8);
+    ctx.fillRect(-13.6, 4.3, 3.6, 3.8);
+
+    // Sleek lance cockpit canopy
+    ctx.fillStyle = cruiseActive ? '#67E8F9' : '#06B6D4';
+    ctx.beginPath();
+    ctx.moveTo(15, 0);
+    ctx.lineTo(4, -2.7);
+    ctx.lineTo(-2.5, 0);
+    ctx.lineTo(4, 2.7);
+    ctx.closePath();
+    ctx.fill();
+    return;
+  }
+
+  if (spec.hullType === 'AEGIS_CARTOGRAPHER') {
+    // AEGIS CARTOGRAPHER: Broad multi-wing deep-space survey hull with triple thrusters & running lights
+    // Swept multi-wing main deck + aft stabilizer fins
+    ctx.fillStyle = '#E2E8F0';
+    ctx.beginPath();
+    ctx.moveTo(23, 0);
+    ctx.lineTo(15, -6.5);
+    ctx.lineTo(18, -9.5);
+    ctx.lineTo(10, -11.5);
+    ctx.lineTo(4, -22.5);
+    ctx.lineTo(-6.5, -22.5);
+    ctx.lineTo(-9, -14.5);
+    ctx.lineTo(-16.5, -16);
+    ctx.lineTo(-17.5, -8.5);
+    ctx.lineTo(-15.5, -5.5);
+    ctx.lineTo(-18.5, -4.4);
+    ctx.lineTo(-18.5, 4.4);
+    ctx.lineTo(-15.5, 5.5);
+    ctx.lineTo(-17.5, 8.5);
+    ctx.lineTo(-16.5, 16);
+    ctx.lineTo(-9, 14.5);
+    ctx.lineTo(-6.5, 22.5);
+    ctx.lineTo(4, 22.5);
+    ctx.lineTo(10, 11.5);
+    ctx.lineTo(18, 9.5);
+    ctx.lineTo(15, 6.5);
+    ctx.closePath();
+    ctx.fill();
+
+    // Starboard shadow half
+    ctx.fillStyle = '#94A3B8';
+    ctx.beginPath();
+    ctx.moveTo(23, 0);
+    ctx.lineTo(15, 6.5);
+    ctx.lineTo(18, 9.5);
+    ctx.lineTo(10, 11.5);
+    ctx.lineTo(4, 22.5);
+    ctx.lineTo(-6.5, 22.5);
+    ctx.lineTo(-9, 14.5);
+    ctx.lineTo(-16.5, 16);
+    ctx.lineTo(-17.5, 8.5);
+    ctx.lineTo(-15.5, 5.5);
+    ctx.lineTo(-18.5, 4.4);
+    ctx.lineTo(-18.5, 0);
+    ctx.closePath();
+    ctx.fill();
+
+    // Reinforced dorsal spine plate
+    ctx.fillStyle = '#CBD5E1';
+    ctx.beginPath();
+    ctx.moveTo(19, 0);
+    ctx.lineTo(7, -5.8);
+    ctx.lineTo(-14.5, -4.8);
+    ctx.lineTo(-14.5, 4.8);
+    ctx.lineTo(7, 5.8);
+    ctx.closePath();
+    ctx.fill();
+
+    // Crisp outer silhouette stroke
+    ctx.strokeStyle = '#0F172A';
+    ctx.lineWidth = 1.3;
+    ctx.beginPath();
+    ctx.moveTo(23, 0);
+    ctx.lineTo(15, -6.5);
+    ctx.lineTo(18, -9.5);
+    ctx.lineTo(10, -11.5);
+    ctx.lineTo(4, -22.5);
+    ctx.lineTo(-6.5, -22.5);
+    ctx.lineTo(-9, -14.5);
+    ctx.lineTo(-16.5, -16);
+    ctx.lineTo(-17.5, -8.5);
+    ctx.lineTo(-15.5, -5.5);
+    ctx.lineTo(-18.5, -4.4);
+    ctx.lineTo(-18.5, 4.4);
+    ctx.lineTo(-15.5, 5.5);
+    ctx.lineTo(-17.5, 8.5);
+    ctx.lineTo(-16.5, 16);
+    ctx.lineTo(-9, 14.5);
+    ctx.lineTo(-6.5, 22.5);
+    ctx.lineTo(4, 22.5);
+    ctx.lineTo(10, 11.5);
+    ctx.lineTo(18, 9.5);
+    ctx.lineTo(15, 6.5);
+    ctx.closePath();
+    ctx.stroke();
+
+    // Triple rear engine nacelles
+    ctx.fillStyle = '#334155';
+    ctx.fillRect(-18.6, -4.0, 4.2, 8.0);
+    ctx.fillRect(-17.2, -13.6, 4.2, 4.4);
+    ctx.fillRect(-17.2, 9.2, 4.2, 4.4);
+
+    // Amber-emerald long-range cartography wing stripes & dorsal array
+    ctx.strokeStyle = spec.accentColor;
+    ctx.lineWidth = 1.8;
+    ctx.beginPath();
+    ctx.moveTo(2.5, -19.5);
+    ctx.lineTo(-4.5, -19.5);
+    ctx.moveTo(2.5, 19.5);
+    ctx.lineTo(-4.5, 19.5);
+    ctx.stroke();
+
+    ctx.strokeStyle = cruiseActive ? '#7DD3FC' : spec.secondaryAccent;
+    ctx.lineWidth = 1.4;
+    ctx.beginPath();
+    ctx.moveTo(-2, -2.2);
+    ctx.lineTo(-11.5, -2.2);
+    ctx.moveTo(-2, 2.2);
+    ctx.lineTo(-11.5, 2.2);
+    ctx.stroke();
+
+    // Broad armored bridge visor
+    ctx.fillStyle = cruiseActive ? '#38BDF8' : '#0EA5E9';
+    ctx.beginPath();
+    ctx.moveTo(14.5, 0);
+    ctx.lineTo(8.5, -4.2);
+    ctx.lineTo(5.2, -3.2);
+    ctx.lineTo(5.2, 3.2);
+    ctx.lineTo(8.5, 4.2);
+    ctx.closePath();
+    ctx.fill();
+
+    // Subtle rhythmic wingtip running lights
+    const navPulse = 0.45 + 0.55 * (0.5 + 0.5 * Math.sin(worldTime * 4.2));
+    ctx.fillStyle = `rgba(251, 191, 36, ${navPulse.toFixed(3)})`;
+    ctx.beginPath();
+    ctx.arc(-0.5, -22.2, 1.8, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.fillStyle = `rgba(52, 211, 153, ${navPulse.toFixed(3)})`;
+    ctx.beginPath();
+    ctx.arc(-0.5, 22.2, 1.8, 0, Math.PI * 2);
+    ctx.fill();
+    return;
+  }
+
+  if (spec.hullType === 'HEAVY_CRUISER') {
+    // HEAVY CRUISER (Void Sovereign): Custom obsidian-and-emerald warship sprite
+    const sprite = getHeavyCruiserSprite();
+    if (sprite) {
+      const drawWidth = 52;
+      const drawHeight = drawWidth * sprite.heightToWidth;
+      ctx.save();
+      // Source artwork faces straight up (-Y); rotate +PI/2 so nose aligns with +X heading
+      ctx.rotate(Math.PI / 2);
+      ctx.imageSmoothingEnabled = true;
+      ctx.imageSmoothingQuality = 'high';
+      ctx.drawImage(
+        sprite.canvas,
+        -drawWidth * 0.5,
+        -drawHeight * 0.5,
+        drawWidth,
+        drawHeight,
+      );
+      ctx.restore();
+      return;
+    }
+
+    // Heavy obsidian-and-emerald vector fallback matching 52x85 elongated cruiser proportions
+    ctx.fillStyle = '#1E242B';
+    ctx.beginPath();
+    ctx.moveTo(42.5, 0);
+    ctx.lineTo(22, -9.2);
+    ctx.lineTo(9.5, -13.5);
+    ctx.lineTo(19, -20.8);
+    ctx.lineTo(1.5, -26);
+    ctx.lineTo(-20, -24.5);
+    ctx.lineTo(-35.5, -16);
+    ctx.lineTo(-29.5, -10.8);
+    ctx.lineTo(-37, -5.8);
+    ctx.lineTo(-41.5, 0);
+    ctx.lineTo(-37, 5.8);
+    ctx.lineTo(-29.5, 10.8);
+    ctx.lineTo(-35.5, 16);
+    ctx.lineTo(-20, 24.5);
+    ctx.lineTo(1.5, 26);
+    ctx.lineTo(19, 20.8);
+    ctx.lineTo(9.5, 13.5);
+    ctx.lineTo(22, 9.2);
+    ctx.closePath();
+    ctx.fill();
+
+    ctx.fillStyle = '#11161C';
+    ctx.beginPath();
+    ctx.moveTo(42.5, 0);
+    ctx.lineTo(22, 9.2);
+    ctx.lineTo(9.5, 13.5);
+    ctx.lineTo(19, 20.8);
+    ctx.lineTo(1.5, 26);
+    ctx.lineTo(-20, 24.5);
+    ctx.lineTo(-35.5, 16);
+    ctx.lineTo(-29.5, 10.8);
+    ctx.lineTo(-37, 5.8);
+    ctx.lineTo(-41.5, 0);
+    ctx.closePath();
+    ctx.fill();
+
+    ctx.strokeStyle = '#334155';
+    ctx.lineWidth = 1.3;
+    ctx.stroke();
+
+    // Glowing emerald forward core & triple stern vents
+    ctx.fillStyle = cruiseActive ? '#86EFAC' : '#4ADE80';
+    ctx.beginPath();
+    ctx.moveTo(29, 0);
+    ctx.lineTo(21, -3.2);
+    ctx.lineTo(15.5, 0);
+    ctx.lineTo(21, 3.2);
+    ctx.closePath();
+    ctx.fill();
+
+    ctx.fillStyle = '#22C55E';
+    ctx.fillRect(-36.5, -9.8, 3.8, 3.4);
+    ctx.fillRect(-38.5, -2.6, 4.6, 5.2);
+    ctx.fillRect(-36.5, 6.4, 3.8, 3.4);
+    return;
+  }
+
+  // HELIOS SURVEYOR (Default): Clean twin-nacelle exploration craft with central sensor dish accent
+  // Swept bridge pylons + twin outboard engine nacelles + central explorer fuselage
+  ctx.fillStyle = '#E2E8F0';
+  ctx.beginPath();
+  ctx.moveTo(23.5, 0);
+  ctx.lineTo(8, -6);
+  ctx.lineTo(0, -11.5);
+  ctx.lineTo(4.5, -13.5);
+  ctx.lineTo(-14.5, -13.5);
+  ctx.lineTo(-15.5, -5.2);
+  ctx.lineTo(-8, -4.5);
+  ctx.lineTo(-10.5, 0);
+  ctx.lineTo(-8, 4.5);
+  ctx.lineTo(-15.5, 5.2);
+  ctx.lineTo(-14.5, 13.5);
+  ctx.lineTo(4.5, 13.5);
+  ctx.lineTo(0, 11.5);
+  ctx.lineTo(8, 6);
+  ctx.closePath();
+  ctx.fill();
+
+  // Starboard shadow half
+  ctx.fillStyle = '#94A3B8';
+  ctx.beginPath();
+  ctx.moveTo(23.5, 0);
+  ctx.lineTo(8, 6);
+  ctx.lineTo(0, 11.5);
+  ctx.lineTo(4.5, 13.5);
+  ctx.lineTo(-14.5, 13.5);
+  ctx.lineTo(-15.5, 5.2);
+  ctx.lineTo(-8, 4.5);
+  ctx.lineTo(-10.5, 0);
+  ctx.closePath();
+  ctx.fill();
+
+  // Crisp silhouette outline
+  ctx.strokeStyle = '#0F172A';
+  ctx.lineWidth = 1.25;
+  ctx.beginPath();
+  ctx.moveTo(23.5, 0);
+  ctx.lineTo(8, -6);
+  ctx.lineTo(0, -11.5);
+  ctx.lineTo(4.5, -13.5);
+  ctx.lineTo(-14.5, -13.5);
+  ctx.lineTo(-15.5, -5.2);
+  ctx.lineTo(-8, -4.5);
+  ctx.lineTo(-10.5, 0);
+  ctx.lineTo(-8, 4.5);
+  ctx.lineTo(-15.5, 5.2);
+  ctx.lineTo(-14.5, 13.5);
+  ctx.lineTo(4.5, 13.5);
+  ctx.lineTo(0, 11.5);
+  ctx.lineTo(8, 6);
+  ctx.closePath();
+  ctx.stroke();
+
+  // Twin rear engine nacelle vents
+  ctx.fillStyle = '#334155';
+  ctx.fillRect(-15.4, -10.4, 4.0, 5.4);
+  ctx.fillRect(-15.4, 5.0, 4.0, 5.4);
+
+  // Sky-blue nacelle class trim stripes
+  ctx.strokeStyle = cruiseActive ? '#7DD3FC' : spec.accentColor;
+  ctx.lineWidth = 1.5;
+  ctx.beginPath();
+  ctx.moveTo(1.5, -11.2);
+  ctx.lineTo(-9.5, -11.2);
+  ctx.moveTo(1.5, 11.2);
+  ctx.lineTo(-9.5, 11.2);
+  ctx.stroke();
+
+  // Central dorsal sensor dish accent
+  ctx.fillStyle = '#1E293B';
+  ctx.strokeStyle = cruiseActive ? '#7DD3FC' : spec.secondaryAccent;
+  ctx.lineWidth = 1.3;
+  ctx.beginPath();
+  ctx.arc(-2.5, 0, 3.9, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.stroke();
+
+  ctx.fillStyle = cruiseActive ? '#BAE6FD' : '#FCD34D';
+  ctx.beginPath();
+  ctx.arc(-2.5, 0, 1.35, 0, Math.PI * 2);
+  ctx.fill();
+
+  // Forward cockpit canopy
+  ctx.fillStyle = cruiseActive ? '#38BDF8' : '#0EA5E9';
+  ctx.beginPath();
+  ctx.moveTo(14, 0);
+  ctx.lineTo(6.5, -3.4);
+  ctx.lineTo(3.2, 0);
+  ctx.lineTo(6.5, 3.4);
+  ctx.closePath();
+  ctx.fill();
 }
 
 function drawExhaustAndShip(
@@ -1871,21 +2809,28 @@ function drawExhaustAndShip(
   zoom: number,
 ): void {
   const { ship, particles, worldTime } = state;
+  const activeSpec = getActiveShipSpec(state.hangarShips, state.activeShipId);
 
   // Exhaust trail particles
   for (let i = 0; i < particles.length; i++) {
     const p = particles[i];
     const ratio = p.life / p.maxLife;
-    ctx.globalAlpha = ratio * (p.cruise ? 0.72 : 0.58);
-    ctx.fillStyle = p.cruise
+    const isEmerald = p.tint === 'EMERALD';
+    const isCyan = !isEmerald && (p.tint === 'CYAN' || p.cruise);
+    ctx.globalAlpha = ratio * (p.cruise ? 0.76 : 0.62);
+    ctx.fillStyle = isEmerald
       ? ratio > 0.45
-        ? '#7DD3FC'
-        : '#0284C7'
-      : ratio > 0.45
-        ? '#FDE68A'
-        : '#F97316';
+        ? '#4ADE80'
+        : '#16A34A'
+      : isCyan
+        ? ratio > 0.45
+          ? '#7DD3FC'
+          : '#0891B2'
+        : ratio > 0.45
+          ? '#FDE68A'
+          : '#F97316';
     ctx.beginPath();
-    ctx.arc(p.x, p.y, Math.max(1.2, p.size * ratio), 0, Math.PI * 2);
+    ctx.arc(p.x, p.y, Math.max(1.1, p.size * ratio), 0, Math.PI * 2);
     ctx.fill();
   }
   ctx.globalAlpha = 1;
@@ -1982,7 +2927,8 @@ function drawExhaustAndShip(
   // Subtle velocity vector tick ahead of ship
   if (ship.speed > 35) {
     const velAngle = Math.atan2(ship.vy, ship.vx);
-    const tickDist = 42 + Math.min(28, (ship.speed / 1680) * 28);
+    const tickDist =
+      42 + Math.min(28, (ship.speed / Math.max(1, activeSpec.cruiseMaxSpeed)) * 28);
     const tx = ship.x + Math.cos(velAngle) * tickDist;
     const ty = ship.y + Math.sin(velAngle) * tickDist;
     ctx.strokeStyle = ship.cruiseActive
@@ -2000,99 +2946,55 @@ function drawExhaustAndShip(
 
   // Subtle supercruise bow wave arc
   if (ship.cruiseActive && ship.speed > 560) {
-    const alpha = Math.min(0.42, ((ship.speed - 560) / 1120) * 0.42);
-    ctx.strokeStyle = `rgba(125, 211, 252, ${alpha.toFixed(3)})`;
+    const denom = Math.max(300, activeSpec.cruiseMaxSpeed - 560);
+    const alpha = Math.min(0.42, ((ship.speed - 560) / denom) * 0.42);
+    const isHeavyCruiser = activeSpec.hullType === 'HEAVY_CRUISER';
+    const bowRadius = isHeavyCruiser
+      ? 46
+      : activeSpec.hullType === 'AEGIS_CARTOGRAPHER'
+        ? 32
+        : 28;
+    ctx.strokeStyle = isHeavyCruiser
+      ? `rgba(74, 222, 128, ${alpha.toFixed(3)})`
+      : `rgba(125, 211, 252, ${alpha.toFixed(3)})`;
     ctx.lineWidth = 2;
     ctx.beginPath();
-    ctx.arc(8, 0, 28, -0.75, 0.75);
+    ctx.arc(8, 0, bowRadius, -0.75, 0.75);
     ctx.stroke();
   }
 
-  // Dynamic vector engine thrust plume
+  // Hull-specific multi-port engine thruster plumes
   if (ship.thrustLevel > 0.04) {
-    const flicker = 0.88 + Math.sin(worldTime * 68) * 0.12;
-    const plumeLen =
-      (ship.cruiseActive ? 54 : 28) * ship.thrustLevel * flicker + 8;
-    const plumeWidth = ship.cruiseActive ? 8.5 : 6;
+    const baseLen = (ship.cruiseActive ? 54 : 28) * ship.thrustLevel;
+    const baseWidth = ship.cruiseActive ? 7.2 : 5.0;
+    const plumeTone: 'CYAN' | 'AMBER' | 'EMERALD' =
+      activeSpec.plumeStyle === 'EMERALD_TRIPLE'
+        ? 'EMERALD'
+        : ship.cruiseActive || activeSpec.plumeStyle === 'CYAN_TWIN'
+          ? 'CYAN'
+          : 'AMBER';
 
-    const grad = ctx.createLinearGradient(-14, 0, -14 - plumeLen, 0);
-    if (ship.cruiseActive) {
-      grad.addColorStop(0, 'rgba(224, 242, 254, 0.95)');
-      grad.addColorStop(0.35, 'rgba(56, 189, 248, 0.72)');
-      grad.addColorStop(1, 'rgba(14, 165, 233, 0)');
-    } else {
-      grad.addColorStop(0, 'rgba(254, 249, 195, 0.95)');
-      grad.addColorStop(0.4, 'rgba(245, 158, 11, 0.72)');
-      grad.addColorStop(1, 'rgba(234, 88, 12, 0)');
-    }
+    // Align Heavy Cruiser plumes dynamically to the processed sprite's true rear stern (+drawHeight / 2)
+    const heavySprite =
+      activeSpec.hullType === 'HEAVY_CRUISER' ? getHeavyCruiserSprite() : null;
+    const heavySternX = heavySprite ? -(52 * heavySprite.heightToWidth) * 0.5 : null;
 
-    ctx.fillStyle = grad;
-    ctx.beginPath();
-    ctx.moveTo(-13, -plumeWidth);
-    ctx.lineTo(-14 - plumeLen, 0);
-    ctx.lineTo(-13, plumeWidth);
-    ctx.closePath();
-    ctx.fill();
-
-    ctx.fillStyle = '#FFFFFF';
-    ctx.beginPath();
-    ctx.moveTo(-13, -plumeWidth * 0.42);
-    ctx.lineTo(-14 - plumeLen * 0.48, 0);
-    ctx.lineTo(-13, plumeWidth * 0.42);
-    ctx.closePath();
-    ctx.fill();
+    activeSpec.thrusterPorts.forEach((port, idx) => {
+      const flicker = 0.88 + Math.sin(worldTime * 68 + idx * 1.9) * 0.12;
+      const len = baseLen * port.lengthScale * flicker + 7;
+      const halfW = baseWidth * port.widthScale;
+      const portX =
+        heavySternX !== null
+          ? idx === 1
+            ? heavySternX + 0.5
+            : heavySternX + 1.4
+          : port.x;
+      drawThrusterPlumeAtPort(ctx, portX, port.y, len, halfW, plumeTone);
+    });
   }
 
-  // Crisp vector surveyor hull
-  ctx.fillStyle = '#E2E8F0';
-  ctx.beginPath();
-  ctx.moveTo(23, 0);
-  ctx.lineTo(-14, -15);
-  ctx.lineTo(-9, -5);
-  ctx.lineTo(-14, -3);
-  ctx.lineTo(-14, 3);
-  ctx.lineTo(-9, 5);
-  ctx.lineTo(-14, 15);
-  ctx.closePath();
-  ctx.fill();
-
-  ctx.fillStyle = '#94A3B8';
-  ctx.beginPath();
-  ctx.moveTo(23, 0);
-  ctx.lineTo(-14, 15);
-  ctx.lineTo(-9, 5);
-  ctx.lineTo(-14, 3);
-  ctx.lineTo(-14, 0);
-  ctx.closePath();
-  ctx.fill();
-
-  ctx.strokeStyle = '#0F172A';
-  ctx.lineWidth = 1.25;
-  ctx.beginPath();
-  ctx.moveTo(23, 0);
-  ctx.lineTo(-14, -15);
-  ctx.lineTo(-9, -5);
-  ctx.lineTo(-14, 0);
-  ctx.lineTo(-9, 5);
-  ctx.lineTo(-14, 15);
-  ctx.closePath();
-  ctx.stroke();
-
-  ctx.fillStyle = ship.cruiseActive ? '#38BDF8' : '#0EA5E9';
-  ctx.beginPath();
-  ctx.moveTo(11, 0);
-  ctx.lineTo(1, -3.5);
-  ctx.lineTo(-3, 0);
-  ctx.lineTo(1, 3.5);
-  ctx.closePath();
-  ctx.fill();
-
-  ctx.strokeStyle = ship.cruiseActive ? '#7DD3FC' : '#F59E0B';
-  ctx.lineWidth = 1.4;
-  ctx.beginPath();
-  ctx.moveTo(-4, 0);
-  ctx.lineTo(-12, 0);
-  ctx.stroke();
+  // Distinct procedural vector hull geometry or custom sprite with class accents
+  drawHullVectorGeometry(ctx, activeSpec, ship.cruiseActive, worldTime);
 
   ctx.restore();
 }
@@ -3734,6 +4636,8 @@ function drawEccentricComets(
   camY: number,
   cssWidth: number,
   cssHeight: number,
+  showOrbitalPaths: boolean,
+  showLabels: boolean,
 ): void {
   if (liveComets.length === 0) return;
 
@@ -3743,23 +4647,25 @@ function drawEccentricComets(
   for (const comet of liveComets) {
     const { data } = comet;
     // Faint dashed elliptical comet orbit path
-    const a = data.semiMajorAxis;
-    const e = data.eccentricity;
-    const b = a * Math.sqrt(Math.max(0.01, 1 - e * e));
-    const centerOffset = -a * e;
-    const centerX = focusPos.x + Math.cos(data.periapsisAngle) * centerOffset;
-    const centerY = focusPos.y + Math.sin(data.periapsisAngle) * centerOffset;
+    if (showOrbitalPaths) {
+      const a = data.semiMajorAxis;
+      const e = data.eccentricity;
+      const b = a * Math.sqrt(Math.max(0.01, 1 - e * e));
+      const centerOffset = -a * e;
+      const centerX = focusPos.x + Math.cos(data.periapsisAngle) * centerOffset;
+      const centerY = focusPos.y + Math.sin(data.periapsisAngle) * centerOffset;
 
-    ctx.save();
-    ctx.translate(centerX, centerY);
-    ctx.rotate(data.periapsisAngle);
-    ctx.setLineDash([16 / zoom, 22 / zoom]);
-    ctx.strokeStyle = 'rgba(56, 189, 248, 0.14)';
-    ctx.lineWidth = 1.15 / zoom;
-    ctx.beginPath();
-    ctx.ellipse(0, 0, a, b, 0, 0, Math.PI * 2);
-    ctx.stroke();
-    ctx.restore();
+      ctx.save();
+      ctx.translate(centerX, centerY);
+      ctx.rotate(data.periapsisAngle);
+      ctx.setLineDash([16 / zoom, 22 / zoom]);
+      ctx.strokeStyle = 'rgba(56, 189, 248, 0.14)';
+      ctx.lineWidth = 1.15 / zoom;
+      ctx.beginPath();
+      ctx.ellipse(0, 0, a, b, 0, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.restore();
+    }
 
     if (
       Math.abs(comet.x - camX) > cullHalfW ||
@@ -3850,14 +4756,98 @@ function drawEccentricComets(
     ctx.fill();
 
     // Label
-    ctx.fillStyle = 'rgba(186, 230, 253, 0.84)';
-    ctx.font = `500 ${10 / zoom}px "IBM Plex Mono", monospace`;
-    ctx.textAlign = 'center';
-    ctx.textBaseline = 'top';
-    ctx.fillText(data.name.toUpperCase(), 0, comaR * 0.75 + 8 / zoom);
+    if (showLabels) {
+      ctx.fillStyle = 'rgba(186, 230, 253, 0.84)';
+      ctx.font = `500 ${10 / zoom}px "IBM Plex Mono", monospace`;
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'top';
+      ctx.fillText(data.name.toUpperCase(), 0, comaR * 0.75 + 8 / zoom);
+    }
 
     ctx.restore();
   }
+}
+
+/**
+ * Selects the focal planet (or fallback star/POI) and frames it gently in the lower third
+ * of the viewport for Title Showcase Mode so the live cosmos breathes beneath the menu stack.
+ */
+function computeTitleShowcaseCamera(
+  sector: SectorData,
+  outpostHostPlanet: PlanetData | null,
+  primaryStarPos: Vec2,
+  worldTime: number,
+  cssWidth: number,
+  cssHeight: number,
+): { camX: number; camY: number; zoom: number } {
+  let targetX = 0;
+  let targetY = 0;
+  let targetRadius = 85;
+  let isStarTarget = false;
+
+  if (outpostHostPlanet) {
+    const pos = getPlanetPosition(outpostHostPlanet, worldTime);
+    targetX = pos.x;
+    targetY = pos.y;
+    targetRadius = outpostHostPlanet.hasRings
+      ? outpostHostPlanet.radius * 1.25
+      : outpostHostPlanet.radius;
+  } else if (sector.planets.length > 0) {
+    let bestPlanet = sector.planets[0];
+    let bestScore = -1;
+    for (const p of sector.planets) {
+      let score = p.radius;
+      if (p.hasRings) score += 55;
+      if (p.category === 'TERRAN' || p.category === 'OCEANIC') score += 48;
+      else if (p.category === 'GAS_GIANT' || p.category === 'ICE_GIANT') score += 34;
+      else if (p.category === 'VOLCANIC') score += 26;
+      score += p.moons.length * 14;
+      if (score > bestScore) {
+        bestScore = score;
+        bestPlanet = p;
+      }
+    }
+    const pos = getPlanetPosition(bestPlanet, worldTime);
+    targetX = pos.x;
+    targetY = pos.y;
+    targetRadius = bestPlanet.hasRings
+      ? bestPlanet.radius * 1.25
+      : bestPlanet.radius;
+  } else if (sector.stars.length > 0) {
+    targetX = primaryStarPos.x;
+    targetY = primaryStarPos.y;
+    targetRadius = Math.max(sector.stars[0].radius * 1.45, 95);
+    isStarTarget = true;
+  } else if (sector.pois.length > 0) {
+    targetX = sector.pois[0].x;
+    targetY = sector.pois[0].y;
+    targetRadius = Math.max(sector.pois[0].radius, 80);
+  }
+
+  const isPortrait = cssHeight > cssWidth;
+  const targetVisualRadius = Math.min(
+    cssWidth * (isPortrait ? 0.23 : 0.16),
+    cssHeight * (isPortrait ? 0.155 : 0.17),
+    152,
+  );
+  const rawZoom = targetVisualRadius / Math.max(targetRadius, 44);
+  const zoom = isStarTarget
+    ? Math.max(0.42, Math.min(1.05, rawZoom))
+    : Math.max(0.55, Math.min(1.48, rawZoom));
+
+  // Position focal body gracefully in the open lower third of the screen (~76% down)
+  const lowerThirdShiftPx = cssHeight * (isPortrait ? 0.265 : 0.245);
+
+  // Subtle slow orbital sway so the camera breathes over the illuminated horizon
+  const swayAngle = worldTime * 0.11;
+  const swayX = Math.cos(swayAngle) * (targetRadius * 0.34 + 20);
+  const swayY = Math.sin(swayAngle * 0.68) * (targetRadius * 0.16 + 10);
+
+  return {
+    camX: targetX + swayX,
+    camY: targetY - lowerThirdShiftPx / zoom + swayY,
+    zoom,
+  };
 }
 
 /**
@@ -3871,40 +4861,28 @@ export function renderUniverse(
   cssHeight: number,
   options: RenderOptions = {},
 ): void {
-  const titleScreenMode = Boolean(options.titleScreenMode);
+  const showcaseBlend = Math.max(
+    0,
+    Math.min(
+      1,
+      options.titleShowcaseBlend !== undefined
+        ? options.titleShowcaseBlend
+        : options.titleScreenMode
+          ? 1
+          : 0,
+    ),
+  );
+  const isPureShowcase = showcaseBlend >= 0.995;
+  const flightVisibility = 1 - showcaseBlend;
+  const guideFade = Math.max(0, Math.min(1, (flightVisibility - 0.25) / 0.75));
+  const showFlightLabels = flightVisibility > 0.35;
+
   const topHudHeight = options.topHudHeight ?? 10;
+  const showGridGuides = options.showGridGuides ?? true;
+  const showOrbitalPaths = options.showOrbitalPaths ?? true;
+  const showEdgeIndicators = options.showEdgeIndicators ?? true;
   const topEdgeSafeY = topHudHeight + 76;
   const sector = getCurrentSector(state);
-
-  let camX = state.ship.x;
-  let camY = state.ship.y;
-  let zoom = state.cameraZoom;
-
-  if (titleScreenMode) {
-    const panAngle = state.worldTime * 0.085;
-    camX = Math.cos(panAngle) * 1450;
-    camY = Math.sin(panAngle) * 1050;
-    zoom = cssWidth < 640 ? 0.36 : 0.46;
-  } else {
-    const mobileScale = cssWidth < 640 ? 0.78 : 1.0;
-    zoom = state.cameraZoom * mobileScale;
-
-    if (state.cameraShake > 0.05) {
-      camX += Math.sin(state.worldTime * 91.7) * state.cameraShake * 2.2;
-      camY += Math.cos(state.worldTime * 77.3) * state.cameraShake * 2.2;
-    }
-
-    // Subtle heat-shimmer ripple when skimming a star corona or passing through a Solar Flare
-    const activeShimmerHeat = Math.max(
-      state.ship.thermalHeat,
-      state.phenomenaState.flareShimmerIntensity,
-    );
-    if (activeShimmerHeat > 0.18) {
-      const shimmer = (activeShimmerHeat - 0.18) * 3.8;
-      camX += Math.sin(state.worldTime * 34.5) * shimmer;
-      camY += Math.cos(state.worldTime * 29.1) * shimmer;
-    }
-  }
 
   // Primary star position for directional planetary terminator lighting
   const primaryStarPos: Vec2 =
@@ -3915,13 +4893,64 @@ export function renderUniverse(
   const cometFocusPos: Vec2 =
     sector.stars.length === 1 ? primaryStarPos : { x: 0, y: 0 };
 
+  const sectorOutpost = getSectorOutpost(sector, state.homeBase);
+  const outpostHostPlanet =
+    sectorOutpost &&
+    sectorOutpost.planetIndex >= 0 &&
+    sectorOutpost.planetIndex < sector.planets.length
+      ? sector.planets[sectorOutpost.planetIndex]
+      : null;
+
+  // Compute active flight camera
+  let flightCamX = state.ship.x;
+  let flightCamY = state.ship.y;
+  const mobileScale = cssWidth < 640 ? 0.78 : 1.0;
+  const flightZoom = state.cameraZoom * mobileScale;
+
+  if (!isPureShowcase) {
+    if (state.cameraShake > 0.05) {
+      flightCamX += Math.sin(state.worldTime * 91.7) * state.cameraShake * 2.2 * flightVisibility;
+      flightCamY += Math.cos(state.worldTime * 77.3) * state.cameraShake * 2.2 * flightVisibility;
+    }
+
+    // Subtle heat-shimmer ripple when skimming a star corona or passing through a Solar Flare
+    const activeShimmerHeat = Math.max(
+      state.ship.thermalHeat,
+      state.phenomenaState.flareShimmerIntensity,
+    );
+    if (activeShimmerHeat > 0.18) {
+      const shimmer = (activeShimmerHeat - 0.18) * 3.8 * flightVisibility;
+      flightCamX += Math.sin(state.worldTime * 34.5) * shimmer;
+      flightCamY += Math.cos(state.worldTime * 29.1) * shimmer;
+    }
+  }
+
+  let camX = flightCamX;
+  let camY = flightCamY;
+  let zoom = flightZoom;
+
+  if (showcaseBlend > 0.001) {
+    const showcaseCam = computeTitleShowcaseCamera(
+      sector,
+      outpostHostPlanet,
+      primaryStarPos,
+      state.worldTime,
+      cssWidth,
+      cssHeight,
+    );
+    camX = flightCamX + (showcaseCam.camX - flightCamX) * showcaseBlend;
+    camY = flightCamY + (showcaseCam.camY - flightCamY) * showcaseBlend;
+    zoom = flightZoom + (showcaseCam.zoom - flightZoom) * showcaseBlend;
+  }
+
   const resolvedWaypoint =
-    !titleScreenMode && state.activeWaypoint
+    showFlightLabels && state.activeWaypoint
       ? resolveWaypointTarget(
           sector,
           state.activeWaypoint,
           state.worldTime,
           state.phenomenaState,
+          state.homeBase,
         )
       : null;
 
@@ -3938,7 +4967,7 @@ export function renderUniverse(
     state.ship.vx,
     state.ship.vy,
     state.ship.cruiseActive,
-    titleScreenMode,
+    showcaseBlend > 0.2,
   );
 
   // 3. World-space geometry
@@ -3947,15 +4976,20 @@ export function renderUniverse(
   ctx.scale(zoom, zoom);
   ctx.translate(-camX, -camY);
 
-  drawCoordinateGridAndBounds(
-    ctx,
-    cssWidth,
-    cssHeight,
-    camX,
-    camY,
-    zoom,
-    state.sectorHexRadius,
-  );
+  if (showGridGuides && guideFade > 0.01) {
+    ctx.save();
+    ctx.globalAlpha = guideFade;
+    drawCoordinateGridAndBounds(
+      ctx,
+      cssWidth,
+      cssHeight,
+      camX,
+      camY,
+      zoom,
+      state.sectorHexRadius,
+    );
+    ctx.restore();
+  }
 
   // Rare Cosmic Phenomena (Supernova Remnants, Proto-Planetary Disks, Magnetars/Ion Storms, EM Pulse Waves)
   drawCosmicPhenomenaLayer(
@@ -3969,7 +5003,7 @@ export function renderUniverse(
     cssWidth,
     cssHeight,
     topEdgeSafeY,
-    !titleScreenMode,
+    showFlightLabels,
   );
 
   drawAsteroidBelts(
@@ -3983,7 +5017,15 @@ export function renderUniverse(
     cssWidth,
     cssHeight,
   );
-  drawOrbitalPaths(ctx, sector, zoom);
+
+  const effectiveOrbitalPaths = showOrbitalPaths && guideFade > 0.01;
+  if (effectiveOrbitalPaths) {
+    ctx.save();
+    ctx.globalAlpha = guideFade;
+    drawOrbitalPaths(ctx, sector, zoom);
+    ctx.restore();
+  }
+
   drawStars(
     ctx,
     sector.stars,
@@ -3994,7 +5036,7 @@ export function renderUniverse(
     cssWidth,
     cssHeight,
     topEdgeSafeY,
-    !titleScreenMode,
+    showFlightLabels,
   );
 
   // Dynamic Solar Flares & Coronal Mass Ejections along active M, K, and B stars
@@ -4008,14 +5050,34 @@ export function renderUniverse(
     zoom,
     state.ship.x,
     state.ship.y,
-    titleScreenMode ? null : state.ship.orbitSyncPlanetId,
+    showFlightLabels ? state.ship.orbitSyncPlanetId : null,
     camX,
     camY,
     cssWidth,
     cssHeight,
     topEdgeSafeY,
-    !titleScreenMode,
+    showFlightLabels,
+    effectiveOrbitalPaths,
   );
+
+  if (sectorOutpost && outpostHostPlanet) {
+    drawOrbitalOutpost(
+      ctx,
+      sectorOutpost,
+      outpostHostPlanet,
+      primaryStarPos,
+      state,
+      zoom,
+      camX,
+      camY,
+      cssWidth,
+      cssHeight,
+      topEdgeSafeY,
+      showFlightLabels,
+      effectiveOrbitalPaths,
+    );
+  }
+
   drawDeepSpacePois(
     ctx,
     sector.pois,
@@ -4026,7 +5088,7 @@ export function renderUniverse(
     cssWidth,
     cssHeight,
     topEdgeSafeY,
-    !titleScreenMode,
+    showFlightLabels,
   );
 
   // Dynamic Eccentric Comets with anti-solar ion & dust tails
@@ -4040,6 +5102,8 @@ export function renderUniverse(
     camY,
     cssWidth,
     cssHeight,
+    effectiveOrbitalPaths,
+    showFlightLabels,
   );
 
   drawSpaceborneEcosystem(
@@ -4054,6 +5118,8 @@ export function renderUniverse(
   );
 
   if (resolvedWaypoint && state.activeWaypoint) {
+    ctx.save();
+    ctx.globalAlpha = guideFade;
     drawWorldWaypointReticle(
       ctx,
       state.activeWaypoint,
@@ -4064,16 +5130,22 @@ export function renderUniverse(
       state.worldTime,
       zoom,
     );
+    ctx.restore();
   }
 
-  if (!titleScreenMode) {
+  if (!isPureShowcase) {
+    ctx.save();
+    ctx.globalAlpha = Math.min(1, flightVisibility * 1.5);
     drawExhaustAndShip(ctx, state, primaryStarPos, zoom);
+    ctx.restore();
   }
 
   ctx.restore();
 
-  // 4. Screen-space navigation cues (hidden on Title Screen)
-  if (!titleScreenMode) {
+  // 4. Screen-space navigation cues (hidden in Title Showcase Mode, faded in smoothly on launch)
+  if (guideFade > 0.01) {
+    ctx.save();
+    ctx.globalAlpha = guideFade;
     const indicatorTopMargin = topHudHeight + 78;
     const indicatorBottomMargin = 114;
     const indicatorSideMargin = 38;
@@ -4095,6 +5167,35 @@ export function renderUniverse(
         indicatorBottomMargin,
         indicatorSideMargin,
       );
+    }
+
+    // Home Base Frontier Outpost off-screen indicator when in Home System
+    if (sectorOutpost && outpostHostPlanet) {
+      const isWaypointTarget =
+        state.activeWaypoint?.targetKind === 'OUTPOST' &&
+        state.activeWaypoint.targetId === sectorOutpost.id;
+      if (!isWaypointTarget) {
+        const outpostPos = getOutpostPosition(
+          sectorOutpost,
+          outpostHostPlanet,
+          state.worldTime,
+        );
+        drawOffscreenTargetIndicator(
+          ctx,
+          cssWidth,
+          cssHeight,
+          camX,
+          camY,
+          zoom,
+          outpostPos.x,
+          outpostPos.y,
+          'OUTPOST',
+          '#FBBF24',
+          indicatorTopMargin,
+          indicatorBottomMargin,
+          indicatorSideMargin,
+        );
+      }
     }
 
     if (sector.stars.length > 0) {
@@ -4221,7 +5322,9 @@ export function renderUniverse(
       );
     }
 
-    drawHexBorderIndicators(ctx, state, cssWidth, cssHeight, topHudHeight);
+    if (showEdgeIndicators) {
+      drawHexBorderIndicators(ctx, state, cssWidth, cssHeight, topHudHeight);
+    }
 
     // Subtle thermal corona / Solar Flare warning vignette
     drawThermalCoronaVignette(
@@ -4249,5 +5352,6 @@ export function renderUniverse(
       state.warpFlashDirection,
       state.warpFlashBlocked,
     );
+    ctx.restore();
   }
 }

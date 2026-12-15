@@ -1,28 +1,34 @@
 import React, { useEffect, useRef } from 'react';
 import { Zap } from 'lucide-react';
 import { UniverseState } from '../types/universe';
+import { drawShipHullMiniSilhouette } from '../canvas/renderer';
 import { getCurrentSector } from '../simulation/engine';
 import { getHexVertices } from '../simulation/hexMath';
 import {
+  getActiveShipSpec,
+  getShipBioRadarRange,
+  getShipRadarRange,
+} from '../simulation/ships';
+import {
   getAsteroidTransform,
   getMoonPosition,
+  getOutpostPosition,
   getPhenomenonAccentColor,
   getPhenomenonPosition,
   getPlanetPosition,
+  getSectorOutpost,
   getStarPosition,
   resolveWaypointTarget,
 } from '../simulation/worldGen';
 
 export interface MinimapRadarProps {
   getLiveState: () => UniverseState;
+  showOutpostAndWaypoints: boolean;
   showBioSignatures: boolean;
   showPhenomena: boolean;
   emInterferenceActive?: boolean;
   onOpenSystemMap: () => void;
 }
-
-const RADAR_RANGE_UNITS = 4600;
-const BIO_RADAR_RANGE_UNITS = 18125;
 
 /**
  * Compact translucent circular corner Minimap Radar.
@@ -30,6 +36,7 @@ const BIO_RADAR_RANGE_UNITS = 18125;
  */
 export const MinimapRadar: React.FC<MinimapRadarProps> = ({
   getLiveState,
+  showOutpostAndWaypoints,
   showBioSignatures,
   showPhenomena,
   emInterferenceActive = false,
@@ -37,6 +44,8 @@ export const MinimapRadar: React.FC<MinimapRadarProps> = ({
 }) => {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const wrapRef = useRef<HTMLButtonElement | null>(null);
+  const showOutpostRef = useRef<boolean>(showOutpostAndWaypoints);
+  showOutpostRef.current = showOutpostAndWaypoints;
   const showBioRef = useRef<boolean>(showBioSignatures);
   showBioRef.current = showBioSignatures;
   const showPhenomenaRef = useRef<boolean>(showPhenomena);
@@ -78,11 +87,17 @@ export const MinimapRadar: React.FC<MinimapRadarProps> = ({
       const ctx = canvas.getContext('2d');
       if (ctx) {
         const state = getLiveState();
+        const activeSpec = getActiveShipSpec(
+          state.hangarShips,
+          state.activeShipId,
+        );
+        const radarRangeUnits = getShipRadarRange(activeSpec);
+        const bioRadarRangeUnits = getShipBioRadarRange(activeSpec);
         const sector = getCurrentSector(state);
         const dpr = canvas.width / Math.max(1, size);
         const half = size * 0.5;
         const maxR = half - 5;
-        const scale = maxR / RADAR_RANGE_UNITS;
+        const scale = maxR / radarRangeUnits;
         const sx0 = state.ship.x;
         const sy0 = state.ship.y;
 
@@ -240,7 +255,7 @@ export const MinimapRadar: React.FC<MinimapRadarProps> = ({
             const worldDx = wx - sx0;
             const worldDy = wy - sy0;
             const worldDist = Math.hypot(worldDx, worldDy);
-            if (worldDist > BIO_RADAR_RANGE_UNITS) return;
+            if (worldDist > bioRadarRangeUnits) return;
 
             const dx = worldDx * scale;
             const dy = worldDy * scale;
@@ -267,8 +282,8 @@ export const MinimapRadar: React.FC<MinimapRadarProps> = ({
                 Math.min(
                   1,
                   1 -
-                    (worldDist - RADAR_RANGE_UNITS) /
-                      (BIO_RADAR_RANGE_UNITS - RADAR_RANGE_UNITS),
+                    (worldDist - radarRangeUnits) /
+                      Math.max(1, bioRadarRangeUnits - radarRangeUnits),
                 ),
               );
               const edgeAlpha = 0.24 + prox * 0.34 + pulse * 0.32;
@@ -343,7 +358,7 @@ export const MinimapRadar: React.FC<MinimapRadarProps> = ({
             const worldDx = pos.x - sx0;
             const worldDy = pos.y - sy0;
             const worldDist = Math.hypot(worldDx, worldDy);
-            if (worldDist > BIO_RADAR_RANGE_UNITS * 1.1) return;
+            if (worldDist > bioRadarRangeUnits * 1.1) return;
 
             const dx = worldDx * scale;
             const dy = worldDy * scale;
@@ -417,61 +432,120 @@ export const MinimapRadar: React.FC<MinimapRadarProps> = ({
           });
         }
 
-        // Active Navigation Waypoint (in-range blip or perimeter direction chevron)
-        const wp = resolveWaypointTarget(
-          sector,
-          state.activeWaypoint,
-          state.worldTime,
-          state.phenomenaState,
-        );
-        if (wp) {
-          const dx = (wp.pos.x - sx0) * scale;
-          const dy = (wp.pos.y - sy0) * scale;
-          const distPx = Math.hypot(dx, dy);
-          if (distPx <= maxR - 2) {
-            ctx.strokeStyle = 'rgba(52, 211, 153, 0.45)';
-            ctx.lineWidth = 1;
-            ctx.beginPath();
-            ctx.moveTo(half, half);
-            ctx.lineTo(half + dx, half + dy);
-            ctx.stroke();
+        // Home Base Frontier Outpost & Active Navigation Waypoint
+        if (showOutpostRef.current) {
+          const outpost = getSectorOutpost(sector, state.homeBase);
+          if (
+            outpost &&
+            outpost.planetIndex >= 0 &&
+            outpost.planetIndex < sector.planets.length
+          ) {
+            const hostPlanet = sector.planets[outpost.planetIndex];
+            const oPos = getOutpostPosition(outpost, hostPlanet, state.worldTime);
+            const odx = (oPos.x - sx0) * scale;
+            const ody = (oPos.y - sy0) * scale;
+            const oDistPx = Math.hypot(odx, ody);
 
-            ctx.strokeStyle = '#34D399';
-            ctx.lineWidth = 1.6;
-            ctx.beginPath();
-            ctx.arc(half + dx, half + dy, 4.5, 0, Math.PI * 2);
-            ctx.stroke();
-          } else {
-            const ang = Math.atan2(dy, dx);
-            const ex = half + Math.cos(ang) * (maxR - 1.5);
-            const ey = half + Math.sin(ang) * (maxR - 1.5);
-            ctx.save();
-            ctx.translate(ex, ey);
-            ctx.rotate(ang);
-            ctx.fillStyle = '#34D399';
-            ctx.beginPath();
-            ctx.moveTo(4.5, 0);
-            ctx.lineTo(-3.2, -3.5);
-            ctx.lineTo(-1.4, 0);
-            ctx.lineTo(-3.2, 3.5);
-            ctx.closePath();
-            ctx.fill();
-            ctx.restore();
+            if (oDistPx <= maxR - 2) {
+              const ox = half + odx;
+              const oy = half + ody;
+              const ringPx = Math.max(4.5, outpost.dockingRingRadius * scale);
+              ctx.strokeStyle = state.ship.isDocked
+                ? 'rgba(52, 211, 153, 0.72)'
+                : 'rgba(251, 191, 36, 0.55)';
+              ctx.lineWidth = 1;
+              ctx.beginPath();
+              ctx.arc(ox, oy, ringPx, 0, Math.PI * 2);
+              ctx.stroke();
+
+              // Crisp golden-amber square/diamond station pip
+              ctx.save();
+              ctx.translate(ox, oy);
+              ctx.fillStyle = state.ship.isDocked ? '#34D399' : '#FBBF24';
+              ctx.fillRect(-2.4, -2.4, 4.8, 4.8);
+              ctx.fillStyle = '#050811';
+              ctx.fillRect(-0.9, -0.9, 1.8, 1.8);
+              ctx.restore();
+            } else {
+              // Out-of-range Frontier Outpost perimeter beacon
+              const ang = Math.atan2(ody, odx);
+              const ex = half + Math.cos(ang) * (maxR - 1.4);
+              const ey = half + Math.sin(ang) * (maxR - 1.4);
+              ctx.save();
+              ctx.translate(ex, ey);
+              ctx.rotate(ang);
+              ctx.fillStyle = '#FBBF24';
+              ctx.beginPath();
+              ctx.moveTo(4.2, 0);
+              ctx.lineTo(-2.4, -2.9);
+              ctx.lineTo(-2.4, 2.9);
+              ctx.closePath();
+              ctx.fill();
+              ctx.restore();
+            }
+          }
+
+          const wp = resolveWaypointTarget(
+            sector,
+            state.activeWaypoint,
+            state.worldTime,
+            state.phenomenaState,
+            state.homeBase,
+          );
+          if (wp) {
+            const dx = (wp.pos.x - sx0) * scale;
+            const dy = (wp.pos.y - sy0) * scale;
+            const distPx = Math.hypot(dx, dy);
+            if (distPx <= maxR - 2) {
+              ctx.strokeStyle = 'rgba(52, 211, 153, 0.45)';
+              ctx.lineWidth = 1;
+              ctx.beginPath();
+              ctx.moveTo(half, half);
+              ctx.lineTo(half + dx, half + dy);
+              ctx.stroke();
+
+              ctx.strokeStyle = '#34D399';
+              ctx.lineWidth = 1.6;
+              ctx.beginPath();
+              ctx.arc(half + dx, half + dy, 4.5, 0, Math.PI * 2);
+              ctx.stroke();
+            } else {
+              const ang = Math.atan2(dy, dx);
+              const ex = half + Math.cos(ang) * (maxR - 1.5);
+              const ey = half + Math.sin(ang) * (maxR - 1.5);
+              ctx.save();
+              ctx.translate(ex, ey);
+              ctx.rotate(ang);
+              ctx.fillStyle = '#34D399';
+              ctx.beginPath();
+              ctx.moveTo(4.5, 0);
+              ctx.lineTo(-3.2, -3.5);
+              ctx.lineTo(-1.4, 0);
+              ctx.lineTo(-3.2, 3.5);
+              ctx.closePath();
+              ctx.fill();
+              ctx.restore();
+            }
           }
         }
 
-        // Centered Ship Heading Chevron
+        // Centered Hull-Matched Ship Silhouette
         ctx.save();
         ctx.translate(half, half);
         ctx.rotate(state.ship.angle);
-        ctx.fillStyle = state.ship.cruiseActive ? '#38BDF8' : '#E2E8F0';
-        ctx.beginPath();
-        ctx.moveTo(5.2, 0);
-        ctx.lineTo(-3.6, -3.4);
-        ctx.lineTo(-1.8, 0);
-        ctx.lineTo(-3.6, 3.4);
-        ctx.closePath();
-        ctx.fill();
+        drawShipHullMiniSilhouette(
+          ctx,
+          activeSpec.hullType,
+          0.95,
+          activeSpec.hullType === 'HEAVY_CRUISER'
+            ? state.ship.cruiseActive
+              ? '#4ADE80'
+              : '#CBD5E1'
+            : state.ship.cruiseActive
+              ? '#38BDF8'
+              : '#E2E8F0',
+          activeSpec.hullType === 'HEAVY_CRUISER' ? '#22C55E' : undefined,
+        );
         ctx.restore();
 
         // Bio-electric static OR Magnetar / Ion Storm Electromagnetic Radar Interference
@@ -554,9 +628,11 @@ export const MinimapRadar: React.FC<MinimapRadarProps> = ({
               : state.ship.thermalHeat > 0.35 ||
                   state.phenomenaState.flareShimmerIntensity > 0.25
                 ? 'rgba(249, 115, 22, 0.72)'
-                : state.ship.orbitSyncPlanetId
-                  ? 'rgba(52, 211, 153, 0.55)'
-                  : 'rgba(148, 163, 184, 0.34)';
+                : state.ship.isDocked
+                  ? 'rgba(52, 211, 153, 0.78)'
+                  : state.ship.orbitSyncPlanetId
+                    ? 'rgba(52, 211, 153, 0.55)'
+                    : 'rgba(148, 163, 184, 0.34)';
         ctx.lineWidth = emAmp > 0.14 ? 1.7 : 1.3;
         ctx.beginPath();
         ctx.arc(half, half, half - 1.2, 0, Math.PI * 2);

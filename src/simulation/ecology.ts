@@ -277,7 +277,10 @@ export function updateSectorEcology(
   ship: ShipState,
   worldTime: number,
   dt: number,
+  sensorRangeMultiplier = 1.0,
 ): EcologyTickResult {
+  const effectiveSightingRange =
+    BIO_SIGHTING_RANGE * Math.max(0.5, sensorRangeMultiplier);
   const activeEcology =
     ecology.sectorKey === sector.key
       ? ecology
@@ -363,7 +366,10 @@ export function updateSectorEcology(
     const midSeg = lev.segments[5] ?? { x: lev.x, y: lev.y };
     const distMid = Math.hypot(midSeg.x - ship.x, midSeg.y - ship.y);
 
-    if (distHead < BIO_SIGHTING_RANGE || distMid < BIO_SIGHTING_RANGE) {
+    if (
+      distHead < effectiveSightingRange ||
+      distMid < effectiveSightingRange
+    ) {
       recordSighting('VOID_LEVIATHAN');
     }
 
@@ -511,7 +517,7 @@ export function updateSectorEcology(
 
     // Gracefully bank slightly wider if ship passes nearby
     const distShip = Math.hypot(manta.x - ship.x, manta.y - ship.y);
-    if (distShip < BIO_SIGHTING_RANGE) {
+    if (distShip < effectiveSightingRange) {
       recordSighting('CORONA_MANTA');
     }
     if (distShip < 440) {
@@ -580,7 +586,7 @@ export function updateSectorEcology(
       }
 
       const distShipToNest = Math.hypot(ship.x - nestX, ship.y - nestY);
-      if (distShipToNest < BIO_SIGHTING_RANGE) {
+      if (distShipToNest < effectiveSightingRange) {
         recordSighting('ASTEROID_SWARMER');
       }
 
@@ -673,7 +679,7 @@ export function updateSectorEcology(
         const angle = spd > 4 ? Math.atan2(vy, vx) : boid.angle;
 
         const distToShip = Math.hypot(x - ship.x, y - ship.y);
-        if (distToShip < BIO_SIGHTING_RANGE) {
+        if (distToShip < effectiveSightingRange) {
           recordSighting('ASTEROID_SWARMER');
         }
 
@@ -760,7 +766,7 @@ export function updateSectorEcology(
     const dyShip = ship.y - y;
     const distShip = Math.hypot(dxShip, dyShip);
 
-    if (distShip < BIO_SIGHTING_RANGE) {
+    if (distShip < effectiveSightingRange) {
       recordSighting('AETHER_JELLY');
     }
 

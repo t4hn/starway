@@ -1,19 +1,26 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   Activity,
+  Anchor,
   BookOpen,
+  Check,
   ChevronLeft,
   Compass,
   Crosshair,
+  Download,
   FlaskConical,
+  HardDrive,
+  Home,
   Map as MapIcon,
   Orbit,
   Package,
+  Pencil,
   Radar,
   Radio,
   RefreshCw,
   Sliders,
   Sparkles,
+  Upload,
   Volume2,
   VolumeX,
   Wrench,
@@ -21,12 +28,15 @@ import {
 } from 'lucide-react';
 import {
   GalaxyConfig,
+  JoystickSide,
   NavigationWaypoint,
   RadarSettings,
   UniverseState,
   WaypointTargetKind,
 } from '../types/universe';
 import { getCurrentSector } from '../simulation/engine';
+import { getActiveOwnedShip } from '../simulation/ships';
+import { CURRENT_SAVE_VERSION } from '../simulation/storage';
 import {
   detectGalaxyPreset,
   formatBioSpeciesHabitat,
@@ -43,9 +53,10 @@ import {
   GalaxyModifierKey,
   getBioSpeciesAccentColor,
   getPhenomenonAccentColor,
+  getSectorOutpost,
 } from '../simulation/worldGen';
 
-export type JoystickSide = 'right' | 'left';
+export type { JoystickSide };
 type DrawerView = 'HOME' | 'TELEMETRY' | 'OPTIONS';
 
 export type RadarFilterKey = Exclude<keyof RadarSettings, 'enabled'>;
@@ -55,6 +66,11 @@ const RADAR_FILTER_OPTIONS: readonly {
   label: string;
   description: string;
 }[] = [
+  {
+    key: 'showOutpostAndWaypoints',
+    label: 'Show Outpost / Waypoints',
+    description: 'Home Frontier Outpost beacon & active navigation waypoint',
+  },
   {
     key: 'showBioSignatures',
     label: 'Show Bio-Signatures',
@@ -73,15 +89,28 @@ export interface AppDrawerProps {
   state: UniverseState;
   joystickSide: JoystickSide;
   radarSettings: RadarSettings;
+  showGridGuides: boolean;
+  showOrbitalPaths: boolean;
+  showEdgeIndicators: boolean;
   muted: boolean;
+  lastSavedAt: number | null;
   onClose: () => void;
   onOpenStarChart: () => void;
   onOpenSystemMap: () => void;
   onSetWaypoint: (waypoint: NavigationWaypoint | null) => void;
+  onSetHomeBase: (gridX: number, gridY: number, stationName?: string) => void;
+  onRenameHomeBase: (stationName: string) => void;
+  onUndock: () => void;
+  onOpenShipyard: () => void;
   onChangeJoystickSide: (side: JoystickSide) => void;
   onToggleMinimap: () => void;
   onToggleRadarFilter: (key: RadarFilterKey) => void;
+  onToggleGridGuides: () => void;
+  onToggleOrbitalPaths: () => void;
+  onToggleEdgeIndicators: () => void;
   onToggleMute: () => void;
+  onExportSave: () => void;
+  onImportSave: (jsonText: string) => { ok: boolean; error?: string };
   onOpenNewGalaxyModal: () => void;
   onDebugSpawnBioNearShip: () => void;
   onDebugSpawnPhenomenaNearShip: () => void;
@@ -93,10 +122,20 @@ function formatSignedCoord(n: number): string {
   return rounded >= 0 ? `+${rounded}` : `${rounded}`;
 }
 
+function formatLastSavedLabel(savedAt: number | null, nowMs: number): string {
+  if (!savedAt) return 'Not yet saved';
+  const elapsedSec = Math.max(0, Math.floor((nowMs - savedAt) / 1000));
+  if (elapsedSec < 5) return 'Saved just now';
+  if (elapsedSec < 60) return `Saved ${elapsedSec}s ago`;
+  const mins = Math.floor(elapsedSec / 60);
+  if (mins < 60) return `Saved ${mins}m ago`;
+  const hrs = Math.floor(mins / 60);
+  return `Saved ${hrs}h ago`;
+}
+
 const OFFLINE_TILES = [
   { id: 'comms', label: 'Comms', icon: Radio },
   { id: 'cargo', label: 'Cargo', icon: Package },
-  { id: 'shipyard', label: 'Shipyard', icon: Wrench },
   { id: 'scanner', label: 'Scanner', icon: Radar },
   { id: 'logbook', label: 'Logbook', icon: BookOpen },
 ] as const;
@@ -155,27 +194,57 @@ export const AppDrawer: React.FC<AppDrawerProps> = ({
   state,
   joystickSide,
   radarSettings,
+  showGridGuides,
+  showOrbitalPaths,
+  showEdgeIndicators,
   muted,
+  lastSavedAt,
   onClose,
   onOpenStarChart,
   onOpenSystemMap,
   onSetWaypoint,
+  onSetHomeBase,
+  onRenameHomeBase,
+  onUndock,
+  onOpenShipyard,
   onChangeJoystickSide,
   onToggleMinimap,
   onToggleRadarFilter,
+  onToggleGridGuides,
+  onToggleOrbitalPaths,
+  onToggleEdgeIndicators,
   onToggleMute,
+  onExportSave,
+  onImportSave,
   onOpenNewGalaxyModal,
   onDebugSpawnBioNearShip,
   onDebugSpawnPhenomenaNearShip,
   onOfflineSubsystemTap,
 }) => {
   const [view, setView] = useState<DrawerView>('HOME');
+  const [confirmingRelocate, setConfirmingRelocate] = useState<boolean>(false);
+  const [editingStationName, setEditingStationName] = useState<boolean>(false);
+  const [stationNameDraft, setStationNameDraft] = useState<string>('');
+  const [importFeedback, setImportFeedback] = useState<{
+    tone: 'success' | 'error';
+    text: string;
+  } | null>(null);
+  const [nowTick, setNowTick] = useState<number>(() => Date.now());
+  const importInputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
     if (!isOpen) {
       setView('HOME');
+      setConfirmingRelocate(false);
+      setEditingStationName(false);
+      setImportFeedback(null);
       return;
     }
+
+    setNowTick(Date.now());
+    const intervalId = window.setInterval(() => {
+      setNowTick(Date.now());
+    }, 5000);
 
     const handleKeyDown = (e: KeyboardEvent) => {
       if (suppressEscape) return;
@@ -189,7 +258,10 @@ export const AppDrawer: React.FC<AppDrawerProps> = ({
       }
     };
     window.addEventListener('keydown', handleKeyDown);
-    return () => window.removeEventListener('keydown', handleKeyDown);
+    return () => {
+      window.clearInterval(intervalId);
+      window.removeEventListener('keydown', handleKeyDown);
+    };
   }, [isOpen, suppressEscape, view, onClose]);
 
   if (!isOpen) return null;
@@ -197,11 +269,51 @@ export const AppDrawer: React.FC<AppDrawerProps> = ({
   const activePreset = detectGalaxyPreset(state.galaxyConfig);
 
   const sector = getCurrentSector(state);
+  const activeOwnedShip = getActiveOwnedShip(
+    state.hangarShips,
+    state.activeShipId,
+  );
+  const sectorOutpost = getSectorOutpost(sector, state.homeBase);
+  const isCurrentHomeSystem = Boolean(
+    state.homeBase &&
+      state.homeBase.q === sector.gridX &&
+      state.homeBase.r === sector.gridY,
+  );
   let visitedCount = 0;
   for (const val of Object.values(state.discovery)) {
     if (val === 'VISITED') visitedCount++;
   }
   const totalMoons = sector.planets.reduce((sum, p) => sum + p.moons.length, 0);
+
+  const handleImportFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+
+    const reader = new FileReader();
+    reader.onload = () => {
+      const text = typeof reader.result === 'string' ? reader.result : '';
+      const res = onImportSave(text);
+      if (res.ok) {
+        setImportFeedback({
+          tone: 'success',
+          text: 'Save imported and restored.',
+        });
+      } else {
+        setImportFeedback({
+          tone: 'error',
+          text: res.error ?? 'Could not import save file.',
+        });
+      }
+    };
+    reader.onerror = () => {
+      setImportFeedback({
+        tone: 'error',
+        text: 'Failed to read selected file.',
+      });
+    };
+    reader.readAsText(file);
+  };
 
   const toggleWaypoint = (
     targetKind: WaypointTargetKind,
@@ -280,6 +392,32 @@ export const AppDrawer: React.FC<AppDrawerProps> = ({
         <div className="overflow-y-auto touch-pan-y px-5 py-5 space-y-5 pb-[max(1.5rem,env(safe-area-inset-bottom,24px))]">
           {view === 'HOME' && (
             <>
+              {/* Docked Status Banner when moored at Frontier Outpost */}
+              {state.ship.isDocked && state.ship.dockedStationName && (
+                <div className="rounded-xl border border-emerald-500/45 bg-emerald-950/35 px-4 py-3 flex items-center justify-between gap-3">
+                  <div className="flex items-center gap-2.5 min-w-0">
+                    <div className="w-8 h-8 rounded-lg border border-emerald-400/45 bg-emerald-500/15 flex items-center justify-center shrink-0">
+                      <Anchor className="w-4 h-4 text-emerald-300" />
+                    </div>
+                    <div className="min-w-0">
+                      <div className="font-mono text-[10px] tracking-wider text-emerald-300 uppercase">
+                        Docked · Station-Keeping Active
+                      </div>
+                      <div className="font-display text-sm font-semibold text-emerald-50 truncate">
+                        {state.ship.dockedStationName}
+                      </div>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={onUndock}
+                    className="h-8 px-3 rounded-lg border border-emerald-400/45 bg-emerald-900/40 hover:bg-emerald-800/55 text-emerald-100 font-display text-xs font-medium transition-colors cursor-pointer whitespace-nowrap shrink-0"
+                  >
+                    Undock
+                  </button>
+                </div>
+              )}
+
               {/* Top Telemetry Card */}
               <div className="rounded-xl border border-slate-800/90 bg-[#0B1528]/85 p-4">
                 <div className="flex items-baseline justify-between gap-3">
@@ -300,15 +438,21 @@ export const AppDrawer: React.FC<AppDrawerProps> = ({
                   </div>
                 </div>
 
-                <div className="mt-3 pt-3 border-t border-slate-800/80 grid grid-cols-2 gap-3 font-mono text-xs tabular-nums">
-                  <div>
+                <div className="mt-3 pt-3 border-t border-slate-800/80 grid grid-cols-3 gap-2 font-mono text-xs tabular-nums">
+                  <div className="min-w-0">
+                    <div className="text-[10px] text-slate-500">Vessel</div>
+                    <div className="text-slate-200 mt-0.5 truncate">
+                      {activeOwnedShip.customName}
+                    </div>
+                  </div>
+                  <div className="text-center min-w-0">
                     <div className="text-[10px] text-slate-500">Local Pos</div>
-                    <div className="text-slate-200 mt-0.5">
+                    <div className="text-slate-200 mt-0.5 truncate">
                       ({formatSignedCoord(state.ship.x)},{' '}
                       {formatSignedCoord(state.ship.y)})
                     </div>
                   </div>
-                  <div className="text-right">
+                  <div className="text-right min-w-0">
                     <div className="text-[10px] text-slate-500">Seed</div>
                     <div className="text-slate-300 mt-0.5 truncate">
                       {state.globalSeed}
@@ -375,7 +519,49 @@ export const AppDrawer: React.FC<AppDrawerProps> = ({
                   </span>
                 </button>
 
-                {/* 5 Offline Placeholder Tiles */}
+                {/* Active Tile 5: Shipyard (Hangar when Docked, Remote Fleet Telemetry when Undocked) */}
+                <button
+                  type="button"
+                  onClick={onOpenShipyard}
+                  className="group flex flex-col items-center gap-1.5 focus-visible:outline-none cursor-pointer"
+                >
+                  <div
+                    className={`relative w-full aspect-square rounded-2xl border group-active:scale-95 transition-all duration-150 flex flex-col items-center justify-center gap-1 px-1 text-center ${
+                      state.ship.isDocked
+                        ? 'border-emerald-400/60 bg-[#0A2524] group-hover:bg-[#0E312F] group-focus-visible:ring-2 group-focus-visible:ring-emerald-400'
+                        : 'border-sky-500/35 bg-[#0D1A30] group-hover:bg-[#132544] group-focus-visible:ring-2 group-focus-visible:ring-sky-400'
+                    }`}
+                  >
+                    <Wrench
+                      className={`w-5 h-5 ${
+                        state.ship.isDocked ? 'text-emerald-300' : 'text-sky-300'
+                      }`}
+                    />
+                    <span
+                      className={`font-mono text-[8px] tracking-wider leading-tight ${
+                        state.ship.isDocked ? 'text-emerald-300' : 'text-sky-300/85'
+                      }`}
+                    >
+                      {state.ship.isDocked ? 'HANGAR' : 'REMOTE'}
+                    </span>
+                  </div>
+                  <span
+                    className={`font-display text-[11px] sm:text-xs font-medium text-center leading-tight whitespace-nowrap ${
+                      state.ship.isDocked ? 'text-emerald-200' : 'text-slate-200'
+                    }`}
+                  >
+                    Shipyard
+                  </span>
+                  <span
+                    className={`text-[9.5px] leading-tight text-center ${
+                      state.ship.isDocked ? 'text-emerald-300/85' : 'text-slate-400'
+                    }`}
+                  >
+                    {state.ship.isDocked ? 'Swap & rename' : 'Fleet telemetry'}
+                  </span>
+                </button>
+
+                {/* 4 Remaining Offline Placeholder Tiles */}
                 {OFFLINE_TILES.map((tile) => {
                   const Icon = tile.icon;
                   return (
@@ -383,7 +569,7 @@ export const AppDrawer: React.FC<AppDrawerProps> = ({
                       key={tile.id}
                       type="button"
                       onClick={() => onOfflineSubsystemTap(tile.label)}
-                      className="group flex flex-col items-center gap-2 opacity-55 hover:opacity-75 transition-opacity focus-visible:outline-none cursor-pointer"
+                      className="group flex flex-col items-center gap-1.5 opacity-55 hover:opacity-75 transition-opacity focus-visible:outline-none cursor-pointer"
                     >
                       <div className="relative w-full aspect-square rounded-2xl border border-slate-800/90 bg-[#0B1222] group-active:scale-95 transition-transform duration-150 flex flex-col items-center justify-center gap-1 group-focus-visible:ring-2 group-focus-visible:ring-slate-500">
                         <Icon className="w-5 h-5 text-slate-400" />
@@ -426,6 +612,176 @@ export const AppDrawer: React.FC<AppDrawerProps> = ({
                   >
                     Clear WP
                   </button>
+                )}
+              </div>
+
+              {/* Home Base / Frontier Outpost Controls */}
+              <div className="rounded-xl border border-slate-800/90 bg-[#0A1426]/80 p-3.5 space-y-2.5">
+                {isCurrentHomeSystem && state.homeBase ? (
+                  <>
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="inline-flex items-center gap-1.5 font-mono text-[11px] text-amber-300 uppercase tracking-wider">
+                        <Home className="w-3.5 h-3.5 text-amber-400" />
+                        Home System · Frontier Outpost
+                      </span>
+                      {!editingStationName && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setStationNameDraft(state.homeBase?.stationName ?? '');
+                            setEditingStationName(true);
+                          }}
+                          className="font-mono text-[11px] text-slate-400 hover:text-amber-200 flex items-center gap-1 cursor-pointer"
+                        >
+                          <Pencil className="w-3 h-3" />
+                          Rename
+                        </button>
+                      )}
+                    </div>
+
+                    {editingStationName ? (
+                      <form
+                        onSubmit={(e) => {
+                          e.preventDefault();
+                          onRenameHomeBase(stationNameDraft);
+                          setEditingStationName(false);
+                        }}
+                        className="flex items-center gap-1.5"
+                      >
+                        <input
+                          type="text"
+                          value={stationNameDraft}
+                          onChange={(e) => setStationNameDraft(e.target.value)}
+                          maxLength={28}
+                          aria-label="Frontier Outpost name"
+                          className="flex-1 min-w-0 h-9 px-3 rounded-lg border border-slate-700 bg-[#050811] font-mono text-xs text-slate-100 focus:outline-none focus:border-amber-400"
+                        />
+                        <button
+                          type="submit"
+                          aria-label="Save station name"
+                          className="h-9 px-3 rounded-lg bg-amber-400 hover:bg-amber-300 text-[#050811] font-display text-xs font-semibold flex items-center gap-1 cursor-pointer shrink-0"
+                        >
+                          <Check className="w-3.5 h-3.5" />
+                          Save
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setEditingStationName(false)}
+                          className="h-9 px-2.5 rounded-lg border border-slate-700 text-slate-400 hover:text-slate-200 cursor-pointer shrink-0"
+                        >
+                          <X className="w-4 h-4" />
+                        </button>
+                      </form>
+                    ) : sectorOutpost ? (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          toggleWaypoint(
+                            'OUTPOST',
+                            sectorOutpost.id,
+                            sectorOutpost.stationName,
+                            '#FBBF24',
+                          )
+                        }
+                        className={`w-full flex items-center justify-between gap-2 text-xs px-3 py-2 rounded-lg border transition-colors cursor-pointer ${
+                          state.activeWaypoint?.targetKind === 'OUTPOST' &&
+                          state.activeWaypoint.targetId === sectorOutpost.id
+                            ? 'border-emerald-500/55 bg-emerald-950/35 text-emerald-100'
+                            : 'border-amber-500/35 bg-amber-950/20 hover:bg-amber-950/35 text-amber-100'
+                        }`}
+                      >
+                        <div className="flex items-center gap-2 min-w-0">
+                          <span className="w-2.5 h-2.5 rounded-xs rotate-45 bg-amber-400 shrink-0" />
+                          <div className="min-w-0 text-left">
+                            <div className="font-display font-semibold truncate">
+                              {sectorOutpost.stationName}
+                            </div>
+                            {sector.planets[sectorOutpost.planetIndex] && (
+                              <div className="font-mono text-[10px] text-slate-400 truncate">
+                                Orbiting {sector.planets[sectorOutpost.planetIndex].name}
+                              </div>
+                            )}
+                          </div>
+                        </div>
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          <span className="font-mono text-[10.5px] text-amber-200/80">
+                            {state.ship.isDocked ? 'Docked' : 'Waypoint'}
+                          </span>
+                          <Crosshair
+                            className={`w-3.5 h-3.5 ${
+                              state.activeWaypoint?.targetKind === 'OUTPOST'
+                                ? 'text-emerald-400'
+                                : 'text-amber-300/75'
+                            }`}
+                          />
+                        </div>
+                      </button>
+                    ) : null}
+                  </>
+                ) : sector.planets.length > 0 ? (
+                  confirmingRelocate && state.homeBase ? (
+                    <div className="space-y-2.5">
+                      <div className="text-xs text-amber-200 leading-relaxed">
+                        Relocate{' '}
+                        <span className="font-semibold">
+                          {state.homeBase.stationName}
+                        </span>{' '}
+                        from Sector ({state.homeBase.q}, {state.homeBase.r}) to{' '}
+                        {sector.name}?
+                      </div>
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            onSetHomeBase(sector.gridX, sector.gridY);
+                            setConfirmingRelocate(false);
+                          }}
+                          className="flex-1 h-9 px-3 rounded-lg bg-amber-400 hover:bg-amber-300 text-[#050811] font-display text-xs font-semibold cursor-pointer whitespace-nowrap"
+                        >
+                          Confirm Relocation
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setConfirmingRelocate(false)}
+                          className="h-9 px-3 rounded-lg border border-slate-700 bg-[#0D182D] hover:bg-[#152544] text-xs text-slate-300 cursor-pointer"
+                        >
+                          Cancel
+                        </button>
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="flex items-center justify-between gap-3">
+                      <div className="min-w-0">
+                        <div className="font-display text-xs sm:text-sm font-medium text-slate-100">
+                          Home System Outpost
+                        </div>
+                        <div className="text-[11px] text-slate-400 truncate mt-0.5">
+                          {state.homeBase
+                            ? `Current: ${state.homeBase.stationName} (${state.homeBase.q}, ${state.homeBase.r})`
+                            : 'Establish an automated Frontier Outpost here'}
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (state.homeBase) {
+                            setConfirmingRelocate(true);
+                          } else {
+                            onSetHomeBase(sector.gridX, sector.gridY);
+                          }
+                        }}
+                        className="h-9 px-3 rounded-lg border border-amber-500/45 bg-amber-950/25 hover:bg-amber-950/45 text-amber-200 font-display text-xs font-medium flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap shrink-0"
+                      >
+                        <Home className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                        Set as Home System
+                      </button>
+                    </div>
+                  )
+                ) : (
+                  <div className="text-xs text-slate-500 flex items-center gap-2">
+                    <Home className="w-3.5 h-3.5 text-slate-600 shrink-0" />
+                    No planets detected — cannot establish Home Outpost in this sector.
+                  </div>
                 )}
               </div>
 
@@ -957,6 +1313,106 @@ export const AppDrawer: React.FC<AppDrawerProps> = ({
                 )}
               </div>
 
+              {/* Flight Guides: Spatial Grid & Nested Orbital Path Rings */}
+              <div className="rounded-xl border border-slate-800/85 bg-[#0A1324]/70 p-4 space-y-3">
+                <div className="flex items-center justify-between gap-4">
+                  <div className="min-w-0">
+                    <div className="font-display text-sm font-semibold text-slate-100">
+                      Show Grid & Sector Guides
+                    </div>
+                    <div className="text-xs text-slate-400 mt-0.5">
+                      Background coordinate grid and hexagonal sector perimeter lines
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={showGridGuides}
+                    aria-label="Show Grid & Sector Guides"
+                    onClick={onToggleGridGuides}
+                    className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full border p-[3px] transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400 ${
+                      showGridGuides
+                        ? 'border-sky-400/70 bg-sky-500/30'
+                        : 'border-slate-700/90 bg-[#070E1C]'
+                    }`}
+                  >
+                    <span
+                      className={`inline-block h-4 w-4 rounded-full transition-transform duration-150 ${
+                        showGridGuides
+                          ? 'translate-x-5 bg-sky-300 shadow-[0_0_8px_rgba(56,189,248,0.55)]'
+                          : 'translate-x-0 bg-slate-500'
+                      }`}
+                    />
+                  </button>
+                </div>
+
+                {/* Indented Sub-Toggle: Show Orbital Paths */}
+                <div className="pt-3 border-t border-slate-800/80">
+                  <div className="ml-1.5 pl-3.5 border-l border-slate-700/80 flex items-center justify-between gap-4">
+                    <div className="min-w-0">
+                      <div className="font-display text-xs sm:text-sm font-medium text-slate-200">
+                        Show Orbital Paths
+                      </div>
+                      <div className="text-[11px] sm:text-xs text-slate-400 mt-0.5">
+                        Planetary, lunar, outpost, and comet orbital guide rings
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={showOrbitalPaths}
+                      aria-label="Show Orbital Paths"
+                      onClick={onToggleOrbitalPaths}
+                      className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full border p-[3px] transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-400 ${
+                        showOrbitalPaths
+                          ? 'border-teal-400/70 bg-teal-500/30'
+                          : 'border-slate-700/90 bg-[#070E1C]'
+                      }`}
+                    >
+                      <span
+                        className={`inline-block h-4 w-4 rounded-full transition-transform duration-150 ${
+                          showOrbitalPaths
+                            ? 'translate-x-5 bg-teal-300 shadow-[0_0_8px_rgba(45,212,191,0.55)]'
+                            : 'translate-x-0 bg-slate-500'
+                        }`}
+                      />
+                    </button>
+                  </div>
+                </div>
+
+                {/* Show Sector Edge Indicators */}
+                <div className="pt-3 border-t border-slate-800/80 flex items-center justify-between gap-4">
+                  <div className="min-w-0">
+                    <div className="font-display text-sm font-semibold text-slate-100">
+                      Show Sector Edge Indicators
+                    </div>
+                    <div className="text-xs text-slate-400 mt-0.5">
+                      Directional N/NE/SE/S/SW/NW border distances and neighbor signatures
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={showEdgeIndicators}
+                    aria-label="Show Sector Edge Indicators"
+                    onClick={onToggleEdgeIndicators}
+                    className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full border p-[3px] transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400 ${
+                      showEdgeIndicators
+                        ? 'border-sky-400/70 bg-sky-500/30'
+                        : 'border-slate-700/90 bg-[#070E1C]'
+                    }`}
+                  >
+                    <span
+                      className={`inline-block h-4 w-4 rounded-full transition-transform duration-150 ${
+                        showEdgeIndicators
+                          ? 'translate-x-5 bg-sky-300 shadow-[0_0_8px_rgba(56,189,248,0.55)]'
+                          : 'translate-x-0 bg-slate-500'
+                      }`}
+                    />
+                  </button>
+                </div>
+              </div>
+
               {/* Joystick Handedness */}
               <div className="flex items-center justify-between gap-4 pt-4 border-t border-slate-800/80">
                 <div>
@@ -1020,6 +1476,69 @@ export const AppDrawer: React.FC<AppDrawerProps> = ({
                     </>
                   )}
                 </button>
+              </div>
+
+              {/* Save & Data Backup / Transfer Section */}
+              <div className="pt-4 border-t border-slate-800/80 space-y-3">
+                <div className="flex items-baseline justify-between gap-3">
+                  <div>
+                    <div className="font-display text-sm font-medium text-slate-100 flex items-center gap-1.5">
+                      <HardDrive className="w-4 h-4 text-sky-400 shrink-0" />
+                      Save & Data
+                    </div>
+                    <div className="text-xs text-slate-400 mt-0.5">
+                      Auto-saves discovered delta state locally
+                    </div>
+                  </div>
+                  <div className="text-right shrink-0">
+                    <div className="font-mono text-[11px] text-emerald-300 tabular-nums">
+                      {formatLastSavedLabel(lastSavedAt, nowTick)}
+                    </div>
+                    <div className="font-mono text-[10px] text-slate-500 tabular-nums">
+                      Save v{CURRENT_SAVE_VERSION}
+                    </div>
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-2 gap-2.5">
+                  <button
+                    type="button"
+                    onClick={onExportSave}
+                    className="h-10 px-3 rounded-lg border border-slate-700/90 bg-[#0D182D] hover:bg-[#152544] active:scale-[0.99] text-slate-100 font-display text-xs sm:text-sm font-medium flex items-center justify-center gap-1.5 transition-all cursor-pointer whitespace-nowrap"
+                  >
+                    <Download className="w-4 h-4 text-sky-300 shrink-0" />
+                    Export Save (JSON)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => importInputRef.current?.click()}
+                    className="h-10 px-3 rounded-lg border border-slate-700/90 bg-[#0D182D] hover:bg-[#152544] active:scale-[0.99] text-slate-100 font-display text-xs sm:text-sm font-medium flex items-center justify-center gap-1.5 transition-all cursor-pointer whitespace-nowrap"
+                  >
+                    <Upload className="w-4 h-4 text-emerald-300 shrink-0" />
+                    Import Save
+                  </button>
+                  <input
+                    ref={importInputRef}
+                    type="file"
+                    accept="application/json,.json"
+                    onChange={handleImportFileChange}
+                    className="hidden"
+                    aria-label="Import In Void's Wake JSON save file"
+                  />
+                </div>
+
+                {importFeedback && (
+                  <div
+                    role="status"
+                    className={`rounded-lg border px-3 py-2 font-mono text-[11px] ${
+                      importFeedback.tone === 'success'
+                        ? 'border-emerald-500/45 bg-emerald-950/35 text-emerald-200'
+                        : 'border-amber-500/50 bg-amber-950/35 text-amber-200'
+                    }`}
+                  >
+                    {importFeedback.text}
+                  </div>
+                )}
               </div>
 
               {/* Active Galaxy Seed, Modifiers & New Seed Generator */}
