@@ -1,38 +1,60 @@
 import {
-  CardinalDirection,
+  BioSightingEvent,
+  BioSpeciesKind,
+  CosmicPhenomenonKind,
   DiscoveryState,
   ExhaustParticle,
+  GalaxyConfig,
+  HexDirection,
+  PhenomenonSightingEvent,
+  SectorBookmark,
   SectorData,
   SimulationInput,
   UniverseState,
   WarpEvent,
 } from '../types/universe';
+import { createSectorEcology, updateSectorEcology } from './ecology';
 import {
+  checkHexBoundaryCross,
+  clampPointToHex,
+  getHexNeighborInDirection,
+  getHexNeighbors,
+  HEX_WARP_INSET,
+  SECTOR_HEX_APOTHEM,
+  SECTOR_HEX_RADIUS,
+  wrapPositionAcrossHexEdge,
+} from './hexMath';
+import {
+  createSectorPhenomenaState,
+  updateSectorPhenomena,
+} from './phenomena';
+import {
+  createDefaultGalaxyConfig,
   generateSector,
   getAsteroidTransform,
   getPlanetPosition,
   getStarPosition,
   HALF_SECTOR,
+  sanitizeGalaxyConfig,
   SECTOR_SIZE,
   sectorKey,
   START_GRID_X,
   START_GRID_Y,
-  UNIVERSE_GRID_SIZE,
 } from './worldGen';
 
 export const DEFAULT_SEED = 'HELIOS-265X';
 
 export const MANEUVER_MAX_SPEED = 480;
-export const CRUISE_MAX_SPEED = 1680; // ~11.9s to traverse 20,000 units
+export const CRUISE_MAX_SPEED = 1680; // ~14.4s to traverse 24,249 u apothem-to-apothem hex span
 const MANEUVER_ACCEL = 860;
 const CRUISE_ACCEL = 1980;
-const WARP_ENTRY_COORD = 9600;
 const MAX_PARTICLES = 72;
 
 const STORAGE_KEY = 'helios_drift_save_v2';
 
 interface SavedUniverseSnapshot {
   globalSeed: string;
+  galaxyConfig?: Partial<GalaxyConfig>;
   worldTime: number;
   currentGridX: number;
   currentGridY: number;
@@ -40,8 +62,14 @@ interface SavedUniverseSnapshot {
   shipY: number;
   shipAngle: number;
   cruiseToggled: boolean;
-  /** Sparse discovery map (only VISITED and SCANNED keys stored). */
+  /** Sparse discovery map keyed by "x,y" (only VISITED and SCANNED keys stored). */
   discovery: Record<string, DiscoveryState>;
+  /** User-pinned sector bookmarks keyed by "x,y". */
+  bookmarks?: Record<string, SectorBookmark>;
+  /** Persisted rare spaceborne life sightings keyed by "x,y". */
+  bioSightings?: Record<string, BioSpeciesKind[]>;
+  /** Persisted cosmic phenomenon sightings keyed by "x,y". */
+  phenomenonSightings?: Record<string, CosmicPhenomenonKind[]>;
 }
 
 export function getDiscoveryState(
@@ -60,20 +88,21 @@ export function ensureSectorCached(
   globalSeed: string,
   gridX: number,
   gridY: number,
+  galaxyConfig?: GalaxyConfig,
 ): SectorData {
   const key = sectorKey(gridX, gridY);
   const existing = sectors[key];
   if (existing) return existing;
-  const generated = generateSector(globalSeed, gridX, gridY);
+  const generated = generateSector(globalSeed, gridX, gridY, galaxyConfig);
   sectors[key] = generated;
   return generated;
 }
 
 /**
- * Applies strict fog-of-war discovery when entering (gridX, gridY) and lazily caches
- * the entered sector + its 4 orthogonal neighbors:
+ * Applies strict fog-of-war discovery when entering any axial hex (gridX, gridY) and lazily caches
+ * the entered sector + its 6 equidistant adjacent hex neighbors across an unbounded grid:
  * - Entered sector becomes 'VISITED'.
- * - Orthogonal neighbors (N, S, E, W) transition from 'UNEXPLORED' to 'SCANNED'.
+ * - Adjacent flat-top hex neighbors (N, NE, SE, S, SW, NW) transition from 'UNEXPLORED' to 'SCANNED'.
  */
 export function applySectorDiscovery(
   discovery: Record<string, DiscoveryState>,
@@ -81,7 +110,7 @@ export function applySectorDiscovery(
   globalSeed: string,
   gridX: number,
   gridY: number,
-  gridSize: number = UNIVERSE_GRID_SIZE,
+  galaxyConfig?: GalaxyConfig,
 ): {
   nextDiscovery: Record<string, DiscoveryState>;
   nextSectors: Record<string, SectorData>;
@@ -93,55 +122,60 @@ export function applySectorDiscovery(
   const nextSectors: Record<string, SectorData> = { ...sectors };
 
   nextDiscovery[currentKey] = 'VISITED';
-  ensureSectorCached(nextSectors, globalSeed, gridX, gridY);
+  ensureSectorCached(nextSectors, globalSeed, gridX, gridY, galaxyConfig);
 
-  const neighbors: readonly [number, number][] = [
-    [gridX, gridY - 1], // N
-    [gridX, gridY + 1], // S
-    [gridX + 1, gridY], // E
-    [gridX - 1, gridY], // W
-  ];
+  const neighbors = getHexNeighbors(gridX, gridY);
 
-  for (const [nx, ny] of neighbors) {
-    if (nx >= 0 && nx < gridSize && ny >= 0 && ny < gridSize) {
-      const nKey = sectorKey(nx, ny);
-      if (!nextDiscovery[nKey] || nextDiscovery[nKey] === 'UNEXPLORED') {
-        nextDiscovery[nKey] = 'SCANNED';
-      }
-      ensureSectorCached(nextSectors, globalSeed, nx, ny);
+  for (const neighbor of neighbors) {
+    const nKey = sectorKey(neighbor.q, neighbor.r);
+    if (!nextDiscovery[nKey] || nextDiscovery[nKey] === 'UNEXPLORED') {
+      nextDiscovery[nKey] = 'SCANNED';
     }
+    ensureSectorCached(nextSectors, globalSeed, neighbor.q, neighbor.r, galaxyConfig);
   }
 
   return { nextDiscovery, nextSectors, newlyDiscovered };
 }
 
 /**
- * Creates a fresh deterministic 32x32 UniverseState with lazy sector caching.
+ * Creates a fresh deterministic unbounded UniverseState with lazy sparse sector caching.
  * Starts the player at (16, 16) marked 'VISITED' with orthogonal neighbors 'SCANNED'.
  */
 export function createUniverseState(
-  globalSeed: string = DEFAULT_SEED,
+  seedOrConfig: string | GalaxyConfig = DEFAULT_SEED,
 ): UniverseState {
+  const galaxyConfig =
+    typeof seedOrConfig === 'string'
+      ? createDefaultGalaxyConfig(seedOrConfig)
+      : sanitizeGalaxyConfig(seedOrConfig, DEFAULT_SEED);
+  const globalSeed = galaxyConfig.seed;
+
   const { nextDiscovery, nextSectors } = applySectorDiscovery(
     {},
     {},
     globalSeed,
     START_GRID_X,
     START_GRID_Y,
-    UNIVERSE_GRID_SIZE,
+    galaxyConfig,
   );
+
+  const startSector = nextSectors[sectorKey(START_GRID_X, START_GRID_Y)];
+  const startEcology = createSectorEcology(startSector, 0);
+  const startPhenomena = createSectorPhenomenaState(startSector, 0);
 
   return {
     globalSeed,
-    gridSize: UNIVERSE_GRID_SIZE,
+    galaxyConfig,
     sectorSize: SECTOR_SIZE,
     halfSector: HALF_SECTOR,
+    sectorHexRadius: SECTOR_HEX_RADIUS,
+    sectorApothem: SECTOR_HEX_APOTHEM,
     worldTime: 0,
     currentGridX: START_GRID_X,
     currentGridY: START_GRID_Y,
     ship: {
       x: 0,
-      y: 2350,
+      y: 2940,
       vx: 0,
       vy: 0,
       angle: -Math.PI / 2,
@@ -158,6 +192,16 @@ export function createUniverseState(
     activeWaypoint: null,
     sectors: nextSectors,
     discovery: nextDiscovery,
+    bookmarks: {},
+    bioSightings: {},
+    phenomenonSightings: {},
+    ecology: startEcology,
+    phenomenaState: startPhenomena,
+    lastBioSightingEvent: null,
+    lastPhenomenonSightingEvent: null,
+    radarStaticIntensity: 0,
+    bioPulseCounter: 0,
+    emPulseCounter: 0,
     lastWarpEvent: null,
     warpFlashAlpha: 0,
     warpFlashDirection: null,
@@ -175,12 +219,17 @@ export function getCurrentSector(state: UniverseState): SectorData {
   const key = sectorKey(state.currentGridX, state.currentGridY);
   const cached = state.sectors[key];
   if (cached) return cached;
-  return generateSector(state.globalSeed, state.currentGridX, state.currentGridY);
+  return generateSector(
+    state.globalSeed,
+    state.currentGridX,
+    state.currentGridY,
+    state.galaxyConfig,
+  );
 }
 
 export function saveUniverseToStorage(state: UniverseState): void {
   try {
-    // Store only VISITED & SCANNED keys to keep localStorage tiny across 1,024 sectors
+    // Store only VISITED & SCANNED keys to keep localStorage compact across infinite space
     const sparseDiscovery: Record<string, DiscoveryState> = {};
     for (const [k, v] of Object.entries(state.discovery)) {
       if (v === 'VISITED' || v === 'SCANNED') {
@@ -190,6 +239,7 @@ export function saveUniverseToStorage(state: UniverseState): void {
 
     const snapshot: SavedUniverseSnapshot = {
       globalSeed: state.globalSeed,
+      galaxyConfig: state.galaxyConfig,
       worldTime: state.worldTime,
       currentGridX: state.currentGridX,
       currentGridY: state.currentGridY,
@@ -198,6 +248,9 @@ export function saveUniverseToStorage(state: UniverseState): void {
       shipAngle: state.ship.angle,
       cruiseToggled: state.ship.cruiseToggled,
       discovery: sparseDiscovery,
+      bookmarks: state.bookmarks,
+      bioSightings: state.bioSightings,
+      phenomenonSightings: state.phenomenonSightings,
     };
     window.localStorage.setItem(STORAGE_KEY, JSON.stringify(snapshot));
   } catch {
@@ -217,20 +270,18 @@ export function loadUniverseFromStorage(): UniverseState | null {
       return null;
     }
 
-    const globalSeed = parsed.globalSeed;
+    const galaxyConfig = sanitizeGalaxyConfig(
+      parsed.galaxyConfig,
+      parsed.globalSeed,
+    );
+    const globalSeed = galaxyConfig.seed;
     const gx =
-      typeof parsed.currentGridX === 'number'
-        ? Math.max(
-            0,
-            Math.min(UNIVERSE_GRID_SIZE - 1, Math.floor(parsed.currentGridX)),
-          )
+      typeof parsed.currentGridX === 'number' && Number.isFinite(parsed.currentGridX)
+        ? Math.trunc(parsed.currentGridX)
         : START_GRID_X;
     const gy =
-      typeof parsed.currentGridY === 'number'
-        ? Math.max(
-            0,
-            Math.min(UNIVERSE_GRID_SIZE - 1, Math.floor(parsed.currentGridY)),
-          )
+      typeof parsed.currentGridY === 'number' && Number.isFinite(parsed.currentGridY)
+        ? Math.trunc(parsed.currentGridY)
         : START_GRID_Y;
 
     const restoredDiscovery: Record<string, DiscoveryState> = {};
@@ -243,16 +294,90 @@ export function loadUniverseFromStorage(): UniverseState | null {
         if (parts.length !== 2) continue;
         const sx = Number(parts[0]);
         const sy = Number(parts[1]);
+        if (Number.isInteger(sx) && Number.isInteger(sy)) {
+          const normKey = sectorKey(sx, sy);
+          restoredDiscovery[normKey] = val;
+          ensureSectorCached(
+            restoredSectors,
+            globalSeed,
+            sx,
+            sy,
+            galaxyConfig,
+          );
+        }
+      }
+    }
+
+    const restoredBookmarks: Record<string, SectorBookmark> = {};
+    if (parsed.bookmarks && typeof parsed.bookmarks === 'object') {
+      for (const bm of Object.values(parsed.bookmarks)) {
         if (
-          Number.isInteger(sx) &&
-          Number.isInteger(sy) &&
-          sx >= 0 &&
-          sx < UNIVERSE_GRID_SIZE &&
-          sy >= 0 &&
-          sy < UNIVERSE_GRID_SIZE
+          bm &&
+          typeof bm === 'object' &&
+          Number.isInteger(bm.gridX) &&
+          Number.isInteger(bm.gridY) &&
+          typeof bm.label === 'string'
         ) {
-          restoredDiscovery[k] = val;
-          ensureSectorCached(restoredSectors, globalSeed, sx, sy);
+          const normKey = sectorKey(bm.gridX, bm.gridY);
+          restoredBookmarks[normKey] = {
+            sectorKey: normKey,
+            gridX: bm.gridX,
+            gridY: bm.gridY,
+            label: bm.label,
+            createdAt: typeof bm.createdAt === 'number' ? bm.createdAt : 0,
+          };
+        }
+      }
+    }
+
+    const validSpecies = new Set<BioSpeciesKind>([
+      'VOID_LEVIATHAN',
+      'CORONA_MANTA',
+      'ASTEROID_SWARMER',
+      'AETHER_JELLY',
+    ]);
+    const restoredBioSightings: Record<string, BioSpeciesKind[]> = {};
+    if (parsed.bioSightings && typeof parsed.bioSightings === 'object') {
+      for (const [k, list] of Object.entries(parsed.bioSightings)) {
+        if (!Array.isArray(list)) continue;
+        const filtered = Array.from(
+          new Set(
+            list.filter(
+              (sp): sp is BioSpeciesKind =>
+                typeof sp === 'string' && validSpecies.has(sp as BioSpeciesKind),
+            ),
+          ),
+        );
+        if (filtered.length > 0) {
+          restoredBioSightings[k] = filtered;
+        }
+      }
+    }
+
+    const validPhenomena = new Set<CosmicPhenomenonKind>([
+      'SUPERNOVA_REMNANT',
+      'MAGNETAR',
+      'ION_STORM',
+      'PROTO_PLANETARY_DISK',
+    ]);
+    const restoredPhenomenonSightings: Record<string, CosmicPhenomenonKind[]> = {};
+    if (
+      parsed.phenomenonSightings &&
+      typeof parsed.phenomenonSightings === 'object'
+    ) {
+      for (const [k, list] of Object.entries(parsed.phenomenonSightings)) {
+        if (!Array.isArray(list)) continue;
+        const filtered = Array.from(
+          new Set(
+            list.filter(
+              (ph): ph is CosmicPhenomenonKind =>
+                typeof ph === 'string' &&
+                validPhenomena.has(ph as CosmicPhenomenonKind),
+            ),
+          ),
+        );
+        if (filtered.length > 0) {
+          restoredPhenomenonSightings[k] = filtered;
         }
       }
     }
@@ -263,33 +388,77 @@ export function loadUniverseFromStorage(): UniverseState | null {
       globalSeed,
       gx,
       gy,
-      UNIVERSE_GRID_SIZE,
+      galaxyConfig,
     );
 
-    const base = createUniverseState(globalSeed);
-    const sx =
-      typeof parsed.shipX === 'number'
-        ? Math.max(-HALF_SECTOR + 200, Math.min(HALF_SECTOR - 200, parsed.shipX))
+    // Hydrate persisted bio & phenomenon sightings onto cached sectors
+    for (const [k, speciesList] of Object.entries(restoredBioSightings)) {
+      const sec = nextSectors[k];
+      if (sec) {
+        nextSectors[k] = {
+          ...sec,
+          sightedSpecies: speciesList,
+        };
+      }
+    }
+    for (const [k, phenList] of Object.entries(restoredPhenomenonSightings)) {
+      const sec = nextSectors[k];
+      if (sec) {
+        nextSectors[k] = {
+          ...sec,
+          sightedPhenomena: phenList,
+        };
+      }
+    }
+
+    const base = createUniverseState(galaxyConfig);
+    const rawShipX =
+      typeof parsed.shipX === 'number' && Number.isFinite(parsed.shipX)
+        ? parsed.shipX
         : 0;
-    const sy =
-      typeof parsed.shipY === 'number'
-        ? Math.max(-HALF_SECTOR + 200, Math.min(HALF_SECTOR - 200, parsed.shipY))
-        : 2350;
+    const rawShipY =
+      typeof parsed.shipY === 'number' && Number.isFinite(parsed.shipY)
+        ? parsed.shipY
+        : 2940;
+    const clampedShipPos = clampPointToHex(
+      rawShipX,
+      rawShipY,
+      SECTOR_HEX_APOTHEM - 250,
+    );
+    const sx = clampedShipPos.x;
+    const sy = clampedShipPos.y;
+    const restoredWorldTime =
+      typeof parsed.worldTime === 'number' && Number.isFinite(parsed.worldTime)
+        ? Math.max(0, parsed.worldTime)
+        : 0;
+
+    const currentSec = nextSectors[sectorKey(gx, gy)];
+    const restoredEcology = createSectorEcology(currentSec, restoredWorldTime);
+    const restoredPhenomenaState = createSectorPhenomenaState(
+      currentSec,
+      restoredWorldTime,
+    );
 
     return {
       ...base,
-      worldTime:
-        typeof parsed.worldTime === 'number' ? Math.max(0, parsed.worldTime) : 0,
+      worldTime: restoredWorldTime,
       currentGridX: gx,
       currentGridY: gy,
       sectors: nextSectors,
       discovery: nextDiscovery,
+      bookmarks: restoredBookmarks,
+      bioSightings: restoredBioSightings,
+      phenomenonSightings: restoredPhenomenonSightings,
+      ecology: restoredEcology,
+      phenomenaState: restoredPhenomenaState,
       ship: {
         ...base.ship,
         x: sx,
         y: sy,
         angle:
-          typeof parsed.shipAngle === 'number' ? parsed.shipAngle : -Math.PI / 2,
+          typeof parsed.shipAngle === 'number' && Number.isFinite(parsed.shipAngle)
+            ? parsed.shipAngle
+            : -Math.PI / 2,
         cruiseToggled: Boolean(parsed.cruiseToggled),
         cruiseActive: Boolean(parsed.cruiseToggled),
       },
@@ -321,8 +490,8 @@ export function advanceWorldTimeOnly(
   const worldTime = prevWorldTime + dt;
   let { x, y } = state.ship;
 
+  const activeSector = getCurrentSector(state);
   if (state.ship.orbitSyncPlanetId && !state.ship.cruiseActive) {
-    const activeSector = getCurrentSector(state);
     const planet = activeSector.planets.find(
       (p) => p.id === state.ship.orbitSyncPlanetId,
     );
@@ -334,9 +503,28 @@ export function advanceWorldTimeOnly(
     }
   }
 
+  const ecoTick = updateSectorEcology(
+    state.ecology,
+    activeSector,
+    { ...state.ship, x, y, speed: 0 },
+    worldTime,
+    dt,
+  );
+
+  const phenTick = updateSectorPhenomena(
+    state.phenomenaState,
+    activeSector,
+    { ...state.ship, x, y, speed: 0 },
+    worldTime,
+    dt,
+    true,
+  );
+
   return {
     ...state,
     worldTime,
+    ecology: ecoTick.nextEcology,
+    phenomenaState: phenTick.nextState,
     ship: {
       ...state.ship,
       x,
@@ -614,6 +802,155 @@ export function updateSimulation(
     }
   }
 
+  // Autonomous Spaceborne Ecosystem tick (Void Leviathans, Corona Mantas, Asteroid Swarmers, Aether Jellies)
+  let bioSightings = state.bioSightings;
+  let lastBioSightingEvent: BioSightingEvent | null = state.lastBioSightingEvent;
+  let radarStaticIntensity = Math.max(0, state.radarStaticIntensity - dt * 0.72);
+  let bioPulseCounter = state.bioPulseCounter;
+  let sectors = state.sectors;
+  let eventCounter = state.eventCounter;
+
+  const ecoResult = updateSectorEcology(
+    state.ecology,
+    activeSector,
+    {
+      ...state.ship,
+      x,
+      y,
+      vx,
+      vy,
+      angle,
+      speed,
+      cruiseActive,
+      cruiseToggled,
+    },
+    worldTime,
+    dt,
+  );
+  let ecology = ecoResult.nextEcology;
+
+  // Apply gentle biological velocity nudges (Asteroid Swarmers / Aether Jelly shockwave repulsion)
+  if (ecoResult.shipImpulseX !== 0 || ecoResult.shipImpulseY !== 0) {
+    vx += ecoResult.shipImpulseX;
+    vy += ecoResult.shipImpulseY;
+    speed = Math.hypot(vx, vy);
+  }
+
+  // Apply gentle thrust/speed dampening when swarmed by provoked Asteroid Swarmers (cleared by CRUISE)
+  if (ecoResult.thrustDampening > 0 && !cruiseActive && dt > 0) {
+    const swarmerDrag = Math.exp(-ecoResult.thrustDampening * 3.4 * dt);
+    vx *= swarmerDrag;
+    vy *= swarmerDrag;
+    speed = Math.hypot(vx, vy);
+  }
+
+  if (ecoResult.triggerRadarStatic) {
+    radarStaticIntensity = 1.0;
+    cameraShake = Math.max(cameraShake, 2.8);
+  }
+  if (ecoResult.bioPulseTriggered) {
+    bioPulseCounter += 1;
+  }
+
+  // Log newly sighted rare spaceborne species (< 1,000 u) directly onto sector data & persistent bioSightings
+  let currentSectorRef = activeSector;
+  if (ecoResult.newlySightedSpecies.length > 0) {
+    const mergedSightings = Array.from(
+      new Set([...currentSectorRef.sightedSpecies, ...ecoResult.newlySightedSpecies]),
+    );
+    currentSectorRef = {
+      ...currentSectorRef,
+      sightedSpecies: mergedSightings,
+    };
+    sectors = {
+      ...sectors,
+      [currentSectorRef.key]: currentSectorRef,
+    };
+    bioSightings = {
+      ...bioSightings,
+      [currentSectorRef.key]: mergedSightings,
+    };
+    eventCounter += 1;
+    lastBioSightingEvent = {
+      id: eventCounter,
+      sectorKey: currentSectorRef.key,
+      sectorName: currentSectorRef.name,
+      gridX: currentSectorRef.gridX,
+      gridY: currentSectorRef.gridY,
+      species: ecoResult.newlySightedSpecies[0],
+    };
+  }
+
+  // Dynamic Cosmic Phenomena & Real-Time System Events tick (Comets, Solar Flares, EM Pulses, Sightings)
+  let phenomenonSightings = state.phenomenonSightings;
+  let lastPhenomenonSightingEvent: PhenomenonSightingEvent | null =
+    state.lastPhenomenonSightingEvent;
+  let emPulseCounter = state.emPulseCounter;
+
+  const phenResult = updateSectorPhenomena(
+    state.phenomenaState,
+    currentSectorRef,
+    {
+      ...state.ship,
+      x,
+      y,
+      vx,
+      vy,
+      angle,
+      speed,
+      cruiseActive,
+      cruiseToggled,
+    },
+    worldTime,
+    dt,
+  );
+  let phenomenaState = phenResult.nextState;
+
+  if (phenResult.shipImpulseX !== 0 || phenResult.shipImpulseY !== 0) {
+    vx += phenResult.shipImpulseX;
+    vy += phenResult.shipImpulseY;
+    speed = Math.hypot(vx, vy);
+  }
+  if (phenResult.flareShake > 0) {
+    cameraShake = Math.max(cameraShake, phenResult.flareShake);
+  }
+  if (phenResult.emShake > 0) {
+    cameraShake = Math.max(cameraShake, phenResult.emShake);
+  }
+  if (phenResult.emPulseHitTriggered) {
+    emPulseCounter += 1;
+  }
+
+  // Proximity sighting registration for Rare Cosmic Phenomena
+  if (phenResult.newlySightedPhenomena.length > 0) {
+    const newKinds = phenResult.newlySightedPhenomena.map((p) => p.kind);
+    const mergedPhenSightings = Array.from(
+      new Set([...currentSectorRef.sightedPhenomena, ...newKinds]),
+    );
+    currentSectorRef = {
+      ...currentSectorRef,
+      sightedPhenomena: mergedPhenSightings,
+    };
+    sectors = {
+      ...sectors,
+      [currentSectorRef.key]: currentSectorRef,
+    };
+    phenomenonSightings = {
+      ...phenomenonSightings,
+      [currentSectorRef.key]: mergedPhenSightings,
+    };
+    eventCounter += 1;
+    lastPhenomenonSightingEvent = {
+      id: eventCounter,
+      sectorKey: currentSectorRef.key,
+      sectorName: currentSectorRef.name,
+      gridX: currentSectorRef.gridX,
+      gridY: currentSectorRef.gridY,
+      kind: phenResult.newlySightedPhenomena[0].kind,
+      name: phenResult.newlySightedPhenomena[0].name,
+    };
+  }
+
   // Smooth thrust visual level
   const targetThrust = inputMag;
   const thrustLevel =
@@ -690,138 +1027,104 @@ export function updateSimulation(
     particleAccumulator = 0;
   }
 
-  // Check seamless edge warping across +/- HALF_SECTOR
+  // Check seamless 6-edge hexagonal boundary warping
   let currentGridX = state.currentGridX;
   let currentGridY = state.currentGridY;
   let discovery = state.discovery;
-  let sectors = state.sectors;
   let lastWarpEvent: WarpEvent | null = state.lastWarpEvent;
-  let eventCounter = state.eventCounter;
   let activeWaypoint = state.activeWaypoint;
 
-  let exitDir: CardinalDirection | null = null;
-  if (x > state.halfSector) {
-    exitDir = 'E';
-  } else if (x < -state.halfSector) {
-    exitDir = 'W';
-  } else if (y > state.halfSector) {
-    exitDir = 'S';
-  } else if (y < -state.halfSector) {
-    exitDir = 'N';
-  }
+  const exitDir: HexDirection | null = checkHexBoundaryCross(
+    x,
+    y,
+    state.sectorHexRadius,
+  );
 
   if (exitDir !== null) {
-    let targetGridX = currentGridX;
-    let targetGridY = currentGridY;
-    if (exitDir === 'E') targetGridX += 1;
-    if (exitDir === 'W') targetGridX -= 1;
-    if (exitDir === 'S') targetGridY += 1;
-    if (exitDir === 'N') targetGridY -= 1;
+    const nextCoord = getHexNeighborInDirection(
+      currentGridX,
+      currentGridY,
+      exitDir,
+    );
 
-    const inBounds =
-      targetGridX >= 0 &&
-      targetGridX < state.gridSize &&
-      targetGridY >= 0 &&
-      targetGridY < state.gridSize;
+    const fromGridX = currentGridX;
+    const fromGridY = currentGridY;
+    currentGridX = nextCoord.q;
+    currentGridY = nextCoord.r;
 
-    if (inBounds) {
-      const fromGridX = currentGridX;
-      const fromGridY = currentGridY;
-      currentGridX = targetGridX;
-      currentGridY = targetGridY;
+    const wrappedPos = wrapPositionAcrossHexEdge(
+      x,
+      y,
+      exitDir,
+      state.sectorHexRadius,
+      HEX_WARP_INSET,
+    );
+    x = wrappedPos.x;
+    y = wrappedPos.y;
 
-      const safeSpan = WARP_ENTRY_COORD - 150;
-      if (exitDir === 'E') {
-        x = -WARP_ENTRY_COORD;
-        y = Math.max(-safeSpan, Math.min(safeSpan, y));
-      } else if (exitDir === 'W') {
-        x = WARP_ENTRY_COORD;
-        y = Math.max(-safeSpan, Math.min(safeSpan, y));
-      } else if (exitDir === 'S') {
-        y = -WARP_ENTRY_COORD;
-        x = Math.max(-safeSpan, Math.min(safeSpan, x));
-      } else {
-        y = WARP_ENTRY_COORD;
-        x = Math.max(-safeSpan, Math.min(safeSpan, x));
-      }
+    particles = [];
+    activeWaypoint = null;
+    orbitSyncPlanetId = null;
+    orbitSyncPlanetName = null;
 
-      particles = [];
-      activeWaypoint = null;
-      orbitSyncPlanetId = null;
-      orbitSyncPlanetName = null;
+    const { nextDiscovery, nextSectors, newlyDiscovered } =
+      applySectorDiscovery(
+        discovery,
+        sectors,
+        state.globalSeed,
+        currentGridX,
+        currentGridY,
+        state.galaxyConfig,
+      );
+    discovery = nextDiscovery;
+    sectors = nextSectors;
 
-      const { nextDiscovery, nextSectors, newlyDiscovered } =
-        applySectorDiscovery(
-          discovery,
-          sectors,
-          state.globalSeed,
-          currentGridX,
-          currentGridY,
-          state.gridSize,
-        );
-      discovery = nextDiscovery;
-      sectors = nextSectors;
-
-      const enteredSector = sectors[sectorKey(currentGridX, currentGridY)];
-      eventCounter += 1;
-      lastWarpEvent = {
-        id: eventCounter,
-        direction: exitDir,
-        fromGridX,
-        fromGridY,
-        toGridX: currentGridX,
-        toGridY: currentGridY,
-        sectorName: enteredSector.name,
-        newlyDiscovered,
-        blocked: false,
-        timestamp: worldTime,
+    const enteredKey = sectorKey(currentGridX, currentGridY);
+    const persistedSightings = bioSightings[enteredKey];
+    const persistedPhenSightings = phenomenonSightings[enteredKey];
+    if (
+      (persistedSightings &&
+        persistedSightings.length > 0 &&
+        sectors[enteredKey].sightedSpecies.length === 0) ||
+      (persistedPhenSightings &&
+        persistedPhenSightings.length > 0 &&
+        sectors[enteredKey].sightedPhenomena.length === 0)
+    ) {
+      sectors[enteredKey] = {
+        ...sectors[enteredKey],
+        sightedSpecies:
+          persistedSightings && persistedSightings.length > 0
+            ? persistedSightings
+            : sectors[enteredKey].sightedSpecies,
+        sightedPhenomena:
+          persistedPhenSightings && persistedPhenSightings.length > 0
+            ? persistedPhenSightings
+            : sectors[enteredKey].sightedPhenomena,
       };
-      warpFlashAlpha = 1;
-      warpFlashDirection = exitDir;
-      warpFlashBlocked = false;
-      cameraShake = 4.5;
-    } else {
-      const boundLimit = state.halfSector - 60;
-      const bounceMin = 150;
-      if (exitDir === 'E') {
-        x = boundLimit;
-        vx = -Math.max(bounceMin, Math.abs(vx) * 0.42);
-      } else if (exitDir === 'W') {
-        x = -boundLimit;
-        vx = Math.max(bounceMin, Math.abs(vx) * 0.42);
-      } else if (exitDir === 'S') {
-        y = boundLimit;
-        vy = -Math.max(bounceMin, Math.abs(vy) * 0.42);
-      } else {
-        y = -boundLimit;
-        vy = Math.max(bounceMin, Math.abs(vy) * 0.42);
-      }
-
-      speed = Math.hypot(vx, vy);
-      const recentlyBlocked =
-        lastWarpEvent?.blocked && worldTime - lastWarpEvent.timestamp < 1.1;
-
-      if (!recentlyBlocked) {
-        const curSector = getCurrentSector(state);
-        eventCounter += 1;
-        lastWarpEvent = {
-          id: eventCounter,
-          direction: exitDir,
-          fromGridX: currentGridX,
-          fromGridY: currentGridY,
-          toGridX: currentGridX,
-          toGridY: currentGridY,
-          sectorName: curSector.name,
-          newlyDiscovered: false,
-          blocked: true,
-          timestamp: worldTime,
-        };
-      }
-      warpFlashAlpha = 0.85;
-      warpFlashDirection = exitDir;
-      warpFlashBlocked = true;
-      cameraShake = 6.5;
     }
+
+    const enteredSector = sectors[enteredKey];
+    ecology = createSectorEcology(enteredSector, worldTime);
+    phenomenaState = createSectorPhenomenaState(enteredSector, worldTime);
+    radarStaticIntensity = 0;
+
+    eventCounter += 1;
+    lastWarpEvent = {
+      id: eventCounter,
+      direction: exitDir,
+      fromGridX,
+      fromGridY,
+      toGridX: currentGridX,
+      toGridY: currentGridY,
+      sectorName: enteredSector.name,
+      newlyDiscovered,
+      blocked: false,
+      timestamp: worldTime,
+    };
+    warpFlashAlpha = 1;
+    warpFlashDirection = exitDir;
+    warpFlashBlocked = false;
+    cameraShake = 4.5;
   }
 
   return {
@@ -832,6 +1135,15 @@ export function updateSimulation(
     activeWaypoint,
     sectors,
     discovery,
+    bioSightings,
+    phenomenonSightings,
+    ecology,
+    phenomenaState,
+    lastBioSightingEvent,
+    lastPhenomenonSightingEvent,
+    radarStaticIntensity,
+    bioPulseCounter,
+    emPulseCounter,
     lastWarpEvent,
     warpFlashAlpha,
     warpFlashDirection,

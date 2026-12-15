@@ -1,8 +1,12 @@
 import {
   AsteroidBeltData,
+  BioSpeciesKind,
+  CosmicPhenomenonKind,
   DeepSpacePoiData,
   DeepSpacePoiKind,
+  EccentricCometData,
   GalacticRegionKind,
+  GalaxyConfig,
   MoonData,
   NavigationWaypoint,
   NebulaRegionInfo,
@@ -10,8 +14,11 @@ import {
   PlanetCategory,
   PlanetData,
   PlanetRingBand,
+  SectorBioSpawn,
   SectorData,
   SectorKind,
+  SectorPhenomenaState,
+  SectorPhenomenonData,
   SpectralClass,
   StarData,
   StellarObjectKind,
@@ -19,17 +26,259 @@ import {
   Vec2,
 } from '../types/universe';
 import {
+  axialToHexPlane,
+  SECTOR_HEX_APOTHEM,
+  SECTOR_HEX_RADIUS,
+  SQRT3,
+} from './hexMath';
+import {
   deriveSectorSeed,
   fbm2D,
   hashStringToSeed,
   SeededRng,
 } from './prng';
 
-export const UNIVERSE_GRID_SIZE = 32;
+export { SECTOR_HEX_APOTHEM, SECTOR_HEX_RADIUS };
+
 export const START_GRID_X = 16;
 export const START_GRID_Y = 16;
-export const SECTOR_SIZE = 20000;
-export const HALF_SECTOR = SECTOR_SIZE / 2;
+export const SECTOR_SIZE = SECTOR_HEX_RADIUS * 2;
+export const HALF_SECTOR = SECTOR_HEX_RADIUS;
+
+export const GALAXY_MODIFIER_BOUNDS = {
+  starDensity: { min: 0.25, max: 2.0, step: 0.05, default: 1.0 },
+  nebulaCoverage: { min: 0.0, max: 2.0, step: 0.05, default: 1.0 },
+  exoticFrequency: { min: 0.0, max: 2.5, step: 0.05, default: 1.0 },
+  phenomenaRarity: { min: 0.0, max: 3.0, step: 0.1, default: 1.0 },
+  lifeRarity: { min: 0.0, max: 3.0, step: 0.1, default: 1.0 },
+  planetAbundance: { min: 0.4, max: 1.8, step: 0.05, default: 1.0 },
+} as const;
+
+export type GalaxyModifierKey = keyof typeof GALAXY_MODIFIER_BOUNDS;
+
+export interface GalaxyPreset {
+  id: 'standard' | 'living_nebula' | 'deep_void';
+  label: string;
+  summary: string;
+  modifiers: Omit<GalaxyConfig, 'seed'>;
+}
+
+export const GALAXY_PRESETS: readonly GalaxyPreset[] = [
+  {
+    id: 'standard',
+    label: 'Standard',
+    summary: 'Balanced spiral arms, nebulae, and worlds',
+    modifiers: {
+      starDensity: 1.0,
+      nebulaCoverage: 1.0,
+      exoticFrequency: 1.0,
+      phenomenaRarity: 1.0,
+      lifeRarity: 1.0,
+      planetAbundance: 1.0,
+    },
+  },
+  {
+    id: 'living_nebula',
+    label: 'Living Nebula',
+    summary: 'Dense gas clouds teeming with spaceborne life',
+    modifiers: {
+      starDensity: 1.35,
+      nebulaCoverage: 1.85,
+      exoticFrequency: 1.0,
+      phenomenaRarity: 1.3,
+      lifeRarity: 2.6,
+      planetAbundance: 1.45,
+    },
+  },
+  {
+    id: 'deep_void',
+    label: 'Deep Void',
+    summary: 'Sparse dark expanses with frequent exotic remnants & anomalies',
+    modifiers: {
+      starDensity: 0.35,
+      nebulaCoverage: 0.2,
+      exoticFrequency: 2.2,
+      phenomenaRarity: 1.9,
+      lifeRarity: 0.6,
+      planetAbundance: 0.6,
+    },
+  },
+];
+
+function clampModifier(
+  value: unknown,
+  min: number,
+  max: number,
+  fallback: number,
+): number {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return fallback;
+  const clamped = Math.max(min, Math.min(max, value));
+  return Math.round(clamped * 100) / 100;
+}
+
+export function createDefaultGalaxyConfig(seed: string): GalaxyConfig {
+  return {
+    seed: seed.trim().toUpperCase() || 'HELIOS-265X',
+    starDensity: GALAXY_MODIFIER_BOUNDS.starDensity.default,
+    nebulaCoverage: GALAXY_MODIFIER_BOUNDS.nebulaCoverage.default,
+    exoticFrequency: GALAXY_MODIFIER_BOUNDS.exoticFrequency.default,
+    phenomenaRarity: GALAXY_MODIFIER_BOUNDS.phenomenaRarity.default,
+    lifeRarity: GALAXY_MODIFIER_BOUNDS.lifeRarity.default,
+    planetAbundance: GALAXY_MODIFIER_BOUNDS.planetAbundance.default,
+  };
+}
+
+export function sanitizeGalaxyConfig(
+  input: Partial<GalaxyConfig> | undefined,
+  fallbackSeed: string,
+): GalaxyConfig {
+  const rawSeed =
+    typeof input?.seed === 'string' && input.seed.trim().length > 0
+      ? input.seed.trim().toUpperCase().slice(0, 24)
+      : fallbackSeed.trim().toUpperCase() || 'HELIOS-265X';
+
+  return {
+    seed: rawSeed,
+    starDensity: clampModifier(
+      input?.starDensity,
+      GALAXY_MODIFIER_BOUNDS.starDensity.min,
+      GALAXY_MODIFIER_BOUNDS.starDensity.max,
+      GALAXY_MODIFIER_BOUNDS.starDensity.default,
+    ),
+    nebulaCoverage: clampModifier(
+      input?.nebulaCoverage,
+      GALAXY_MODIFIER_BOUNDS.nebulaCoverage.min,
+      GALAXY_MODIFIER_BOUNDS.nebulaCoverage.max,
+      GALAXY_MODIFIER_BOUNDS.nebulaCoverage.default,
+    ),
+    exoticFrequency: clampModifier(
+      input?.exoticFrequency,
+      GALAXY_MODIFIER_BOUNDS.exoticFrequency.min,
+      GALAXY_MODIFIER_BOUNDS.exoticFrequency.max,
+      GALAXY_MODIFIER_BOUNDS.exoticFrequency.default,
+    ),
+    phenomenaRarity: clampModifier(
+      input?.phenomenaRarity,
+      GALAXY_MODIFIER_BOUNDS.phenomenaRarity.min,
+      GALAXY_MODIFIER_BOUNDS.phenomenaRarity.max,
+      GALAXY_MODIFIER_BOUNDS.phenomenaRarity.default,
+    ),
+    lifeRarity: clampModifier(
+      input?.lifeRarity,
+      GALAXY_MODIFIER_BOUNDS.lifeRarity.min,
+      GALAXY_MODIFIER_BOUNDS.lifeRarity.max,
+      GALAXY_MODIFIER_BOUNDS.lifeRarity.default,
+    ),
+    planetAbundance: clampModifier(
+      input?.planetAbundance,
+      GALAXY_MODIFIER_BOUNDS.planetAbundance.min,
+      GALAXY_MODIFIER_BOUNDS.planetAbundance.max,
+      GALAXY_MODIFIER_BOUNDS.planetAbundance.default,
+    ),
+  };
+}
+
+export function detectGalaxyPreset(
+  config: Pick<
+    GalaxyConfig,
+    | 'starDensity'
+    | 'nebulaCoverage'
+    | 'exoticFrequency'
+    | 'phenomenaRarity'
+    | 'lifeRarity'
+    | 'planetAbundance'
+  >,
+): GalaxyPreset | null {
+  for (const preset of GALAXY_PRESETS) {
+    const m = preset.modifiers;
+    if (
+      Math.abs(config.starDensity - m.starDensity) < 0.005 &&
+      Math.abs(config.nebulaCoverage - m.nebulaCoverage) < 0.005 &&
+      Math.abs(config.exoticFrequency - m.exoticFrequency) < 0.005 &&
+      Math.abs(config.phenomenaRarity - m.phenomenaRarity) < 0.005 &&
+      Math.abs(config.lifeRarity - m.lifeRarity) < 0.005 &&
+      Math.abs(config.planetAbundance - m.planetAbundance) < 0.005
+    ) {
+      return preset;
+    }
+  }
+  return null;
+}
+
+export function formatStarDensityLabel(value: number): string {
+  if (value <= 0.45) return 'Sparse';
+  if (value <= 0.8) return 'Low';
+  if (value <= 1.2) return 'Normal';
+  if (value <= 1.6) return 'High';
+  return 'Abundant';
+}
+
+export function formatNebulaCoverageLabel(value: number): string {
+  if (value <= 0.001) return 'None';
+  if (value <= 0.45) return 'Rare';
+  if (value <= 0.8) return 'Low';
+  if (value <= 1.2) return 'Normal';
+  if (value <= 1.6) return 'High';
+  return 'Abundant';
+}
+
+export function formatExoticFrequencyLabel(value: number): string {
+  if (value <= 0.001) return 'None';
+  if (value <= 0.55) return 'Rare';
+  if (value <= 1.2) return 'Normal';
+  if (value <= 1.85) return 'High';
+  return 'Abundant';
+}
+
+export function formatPhenomenaRarityLabel(value: number): string {
+  if (value <= 0.001) return 'None';
+  if (value <= 0.45) return 'Ultra-Rare';
+  if (value <= 0.85) return 'Rare';
+  if (value <= 1.45) return 'Normal';
+  return 'Volatile';
+}
+
+export function formatLifeRarityLabel(value: number): string {
+  if (value <= 0.001) return 'None';
+  if (value <= 0.65) return 'Rare';
+  if (value <= 1.35) return 'Normal';
+  if (value <= 2.2) return 'High';
+  return 'Abundant';
+}
+
+export function formatPlanetAbundanceLabel(value: number): string {
+  if (value <= 0.65) return 'Rare';
+  if (value <= 0.85) return 'Low';
+  if (value <= 1.15) return 'Normal';
+  if (value <= 1.45) return 'High';
+  return 'Abundant';
+}
+
+export function formatModifierValueLabel(
+  key: GalaxyModifierKey,
+  value: number,
+): string {
+  switch (key) {
+    case 'starDensity':
+      return formatStarDensityLabel(value);
+    case 'nebulaCoverage':
+      return formatNebulaCoverageLabel(value);
+    case 'exoticFrequency':
+      return formatExoticFrequencyLabel(value);
+    case 'phenomenaRarity':
+      return formatPhenomenaRarityLabel(value);
+    case 'lifeRarity':
+      return formatLifeRarityLabel(value);
+    case 'planetAbundance':
+      return formatPlanetAbundanceLabel(value);
+  }
+}
+
+export function formatModifierMultiplier(value: number): string {
+  if (value <= 0.001) return '0×';
+  const rounded = Math.round(value * 100) / 100;
+  return `${Number(rounded.toFixed(2))}×`;
+}
 
 export function sectorKey(gridX: number, gridY: number): string {
   return `${gridX},${gridY}`;
@@ -202,63 +451,139 @@ const DEEP_SPACE_NAMES = [
   'Rift',
 ] as const;
 
-const ROMAN_NUMERALS = ['I', 'II', 'III', 'IV', 'V', 'VI', 'VII'] as const;
+const ROMAN_NUMERALS = [
+  'I',
+  'II',
+  'III',
+  'IV',
+  'V',
+  'VI',
+  'VII',
+  'VIII',
+  'IX',
+  'X',
+  'XI',
+  'XII',
+] as const;
 const MOON_LETTERS = ['a', 'b', 'c', 'd'] as const;
 
 /**
- * Samples deterministic galactic macro-region fields at (gridX, gridY).
+ * Samples unbounded, continuous multi-octave 2D spatial noise at any integer (gridX, gridY).
+ * Flying outward in any direction (positive or negative) naturally transitions across vast
+ * intergalactic voids into new spiral arms, dense star clusters, and multi-sector nebula regions.
  */
 export function sampleGalacticFields(
   globalSeed: string,
   gridX: number,
   gridY: number,
+  galaxyConfig?: GalaxyConfig,
 ): {
   regionKind: GalacticRegionKind;
   density: number;
+  macroField: number;
   nebula: NebulaRegionInfo;
 } {
-  const densitySeed = hashStringToSeed(`${globalSeed}::GALAXY_DENSITY`);
+  const starDensity = galaxyConfig?.starDensity ?? 1.0;
+  const nebulaCoverage = galaxyConfig?.nebulaCoverage ?? 1.0;
+
+  const macroSeed = hashStringToSeed(`${globalSeed}::COSMIC_MACRO`);
+  const warpXSeed = hashStringToSeed(`${globalSeed}::SPIRAL_WARP_X`);
+  const warpYSeed = hashStringToSeed(`${globalSeed}::SPIRAL_WARP_Y`);
+  const armSeed = hashStringToSeed(`${globalSeed}::SPIRAL_ARM_FIELD`);
+  const detailSeed = hashStringToSeed(`${globalSeed}::GALAXY_DENSITY`);
   const nebulaSeed = hashStringToSeed(`${globalSeed}::NEBULA_FIELD`);
   const hueSeed = hashStringToSeed(`${globalSeed}::NEBULA_HUE`);
 
-  const cx = (UNIVERSE_GRID_SIZE - 1) * 0.5;
-  const dx = gridX - cx;
-  const dy = gridY - cx;
-  const radialDist = Math.hypot(dx, dy) / (UNIVERSE_GRID_SIZE * 0.5);
-  const theta = Math.atan2(dy, dx);
+  // Convert flat-top axial (q, r) to isotropic Euclidean hex coordinates (neighbor spacing = 1.0)
+  const hexPos = axialToHexPlane(gridX, gridY);
+  const hx = hexPos.x / SQRT3;
+  const hy = hexPos.y / SQRT3;
 
-  const spiralPhase = theta * 2 + radialDist * 4.4;
-  const spiralRidge = (Math.sin(spiralPhase) + 1) * 0.5;
-  const noiseDensity = fbm2D(gridX * 0.155, gridY * 0.155, densitySeed, 3);
-  const coreBonus = Math.max(0, 1 - radialDist * 0.72) * 0.14;
-  const density = Math.max(
-    0,
-    Math.min(1, noiseDensity * 0.68 + spiralRidge * 0.24 + coreBonus),
+  // Vast cosmic super-structure: alternates between rich galactic expanses and deep intergalactic voids
+  const macroField = fbm2D(
+    hx * 0.032 + 3.7,
+    hy * 0.032 - 5.1,
+    macroSeed,
+    3,
   );
 
+  // Domain-warped ridge noise forms sweeping, continuous spiral arms anywhere in the infinite plane
+  const warpX =
+    (fbm2D(hx * 0.048 + 13.1, hy * 0.048 - 8.4, warpXSeed, 2) - 0.5) * 14;
+  const warpY =
+    (fbm2D(hx * 0.048 - 6.9, hy * 0.048 + 17.3, warpYSeed, 2) - 0.5) * 14;
+  const warpedArmRaw = fbm2D(
+    (hx + warpX) * 0.082,
+    (hy + warpY) * 0.082,
+    armSeed,
+    3,
+  );
+  // Ridge transform peaks cleanly along curved spiral filaments
+  const spiralRidge = Math.max(0, 1 - Math.abs(warpedArmRaw * 2 - 1) * 1.35);
+
+  // Mid-scale stellar cluster density
+  const detailDensity = fbm2D(hx * 0.155, hy * 0.155, detailSeed, 3);
+
+  // Gentle local anchor around the starting spawn (16, 16) so the home region begins inside a lively arm
+  const startPos = axialToHexPlane(START_GRID_X, START_GRID_Y);
+  const dxHome = (hexPos.x - startPos.x) / SQRT3;
+  const dyHome = (hexPos.y - startPos.y) / SQRT3;
+  const homeDistSq = dxHome * dxHome + dyHome * dyHome;
+  const homeBoost =
+    Math.exp(-homeDistSq / (2 * 13 * 13)) * 0.16 * Math.min(1, starDensity);
+
+  // Combine cosmic macro-structure, curved spiral arms, local cluster pockets, and Star Density modifier
+  const densityShift = (starDensity - 1.0) * 0.2;
+  const rawDensity =
+    macroField * 0.44 +
+    spiralRidge * 0.28 +
+    detailDensity * 0.28 +
+    homeBoost +
+    densityShift;
+  const density = Math.max(0, Math.min(1, rawDensity));
+
   let regionKind: GalacticRegionKind;
-  if (density >= 0.61) {
+  if (density >= 0.62) {
     regionKind = 'STAR_CLUSTER';
-  } else if (density >= 0.4) {
+  } else if (density >= 0.43) {
     regionKind = 'GALACTIC_ARM';
   } else {
     regionKind = 'GALACTIC_VOID';
   }
 
+  // Contiguous multi-sector nebula regions scaled deterministically by nebulaCoverage
   const nebField = fbm2D(
-    gridX * 0.165 + 11.3,
-    gridY * 0.165 - 7.1,
+    hx * 0.145 + 11.3,
+    hy * 0.145 - 7.1,
     nebulaSeed,
-    3,
+    4,
   );
-  const isNebula = nebField >= 0.555;
-  const rawIntensity = isNebula
-    ? Math.min(1, 0.42 + ((nebField - 0.555) / 0.32) * 0.58)
-    : 0.08 + nebField * 0.08;
+  const baseNebThreshold = regionKind === 'GALACTIC_VOID' ? 0.61 : 0.545;
+  let isNebula = false;
+  let rawIntensity = 0;
+
+  if (nebulaCoverage > 0.001) {
+    const thresholdOffset =
+      nebulaCoverage >= 1.0
+        ? -(nebulaCoverage - 1.0) * 0.185
+        : (1.0 - nebulaCoverage) * 0.175;
+    const nebThreshold = Math.max(
+      0.24,
+      Math.min(0.84, baseNebThreshold + thresholdOffset),
+    );
+    isNebula = nebField >= nebThreshold;
+    const intensityScale = Math.min(1.25, 0.72 + nebulaCoverage * 0.28);
+    rawIntensity = isNebula
+      ? Math.min(
+          1,
+          (0.42 + ((nebField - nebThreshold) / 0.3) * 0.58) * intensityScale,
+        )
+      : (0.08 + nebField * 0.08) * Math.min(1, nebulaCoverage);
+  }
 
   const hueNoise = fbm2D(
-    gridX * 0.075 - 4.2,
-    gridY * 0.075 + 9.4,
+    hx * 0.062 - 4.2,
+    hy * 0.062 + 9.4,
     hueSeed,
     2,
   );
@@ -271,6 +596,7 @@ export function sampleGalacticFields(
   return {
     regionKind,
     density,
+    macroField,
     nebula: {
       isNebula,
       rgb: palette.rgb,
@@ -308,8 +634,9 @@ function generateSystemName(
   if (kind === 'DEEP_SPACE') {
     return `${stem} ${rng.pick(DEEP_SPACE_NAMES)}`;
   }
-  const catalogNum =
-    (gridY * UNIVERSE_GRID_SIZE + gridX + 17) * 2 + rng.int(1, 9);
+  const coordHash =
+    Math.abs((Math.imul(gridX, 73) ^ Math.imul(gridY, 197)) + 413) % 880;
+  const catalogNum = 100 + coordHash + rng.int(1, 19);
   return `${stem}-${catalogNum}`;
 }
 
@@ -401,7 +728,7 @@ function pickPlanetFromOrbitalZone(
 } {
   const effectiveLum = Math.max(0.14, totalLuminosity);
   const insolation =
-    (Math.sqrt(effectiveLum) * 3200) / Math.max(700, orbitRadius);
+    (Math.sqrt(effectiveLum) * 4000) / Math.max(875, orbitRadius);
 
   let category: PlanetCategory;
   const r = rng.next();
@@ -623,37 +950,406 @@ function rollNaturalTags(
 }
 
 /**
+ * Deterministic biome-weighted rare spaceborne life generator (~15-20% of sectors overall).
+ * Rolls spawn chances directly within eligible biomes:
+ * - Void Leviathans (1-2): ~25% chance in sectors tagged as Nebula Regions.
+ * - Corona Mantas (2-4): ~20% chance in systems with an F, G, or K main-sequence star.
+ * - Asteroid Swarmers (1-2 nest clusters): ~25% chance in systems containing an Asteroid Belt.
+ * - Aether Jellies (2-5): ~20% chance in starless Void or Exotic Remnant sectors.
+ */
+function rollBiomeSpaceborneLife(
+  sectorSeed: number,
+  key: string,
+  kind: SectorKind,
+  stars: StarData[],
+  asteroidBelts: AsteroidBeltData[],
+  nebula: NebulaRegionInfo,
+  lifeRarity: number,
+): SectorBioSpawn[] {
+  if (lifeRarity <= 0.001) return [];
+
+  const eligible: Array<{ species: BioSpeciesKind; chance: number }> = [];
+
+  if (nebula.isNebula) {
+    eligible.push({ species: 'VOID_LEVIATHAN', chance: 0.25 });
+  }
+
+  const warmStars = stars.filter(
+    (s) =>
+      s.objectKind === 'MAIN_SEQUENCE' &&
+      (s.spectralClass === 'F' ||
+        s.spectralClass === 'G' ||
+        s.spectralClass === 'K'),
+  );
+  if (warmStars.length > 0) {
+    eligible.push({ species: 'CORONA_MANTA', chance: 0.2 });
+  }
+
+  const primaryBelt = asteroidBelts[0];
+  if (primaryBelt && primaryBelt.asteroids.length >= 2) {
+    eligible.push({ species: 'ASTEROID_SWARMER', chance: 0.25 });
+  }
+
+  const isStarlessVoid = kind === 'DEEP_SPACE' && stars.length === 0;
+  const isExoticRemnant = kind === 'EXOTIC_SYSTEM';
+  if (isStarlessVoid || isExoticRemnant) {
+    eligible.push({ species: 'AETHER_JELLY', chance: 0.2 });
+  }
+
+  if (eligible.length === 0) return [];
+
+  // Deterministically select one eligible biome niche, then scale target rate by lifeRarity
+  const bioRng = new SeededRng((sectorSeed ^ 0x42494f37) >>> 0);
+  const candidate = bioRng.pick(eligible);
+  const effectiveChance = Math.min(0.95, candidate.chance * lifeRarity);
+  if (bioRng.next() >= effectiveChance) {
+    return [];
+  }
+
+  const chosen = candidate.species;
+  const spawnSeed = bioRng.int(1, 0x7fffffff);
+
+  if (chosen === 'VOID_LEVIATHAN') {
+    return [
+      {
+        id: `${key}-bio-leviathan`,
+        species: 'VOID_LEVIATHAN',
+        seed: spawnSeed,
+        count: bioRng.int(1, 2),
+      },
+    ];
+  }
+
+  if (chosen === 'CORONA_MANTA') {
+    const hostStar = bioRng.pick(warmStars);
+    return [
+      {
+        id: `${key}-bio-manta`,
+        species: 'CORONA_MANTA',
+        seed: spawnSeed,
+        count: bioRng.int(2, 4),
+        hostStarId: hostStar.id,
+      },
+    ];
+  }
+
+  if (chosen === 'ASTEROID_SWARMER' && primaryBelt) {
+    const nestCount = bioRng.int(1, 2);
+    const chosenIds: string[] = [];
+    const totalRocks = primaryBelt.asteroids.length;
+    const firstIdx = bioRng.int(0, totalRocks - 1);
+    // Space out second nest near opposite side of the belt if 2 clusters spawn
+    const indices =
+      nestCount === 1
+        ? [firstIdx]
+        : [firstIdx, (firstIdx + Math.floor(totalRocks / 2)) % totalRocks];
+
+    for (const idx of indices) {
+      const rock = primaryBelt.asteroids[idx];
+      // Make nest asteroid slightly larger and visually marked with bioluminescent veins
+      rock.radius = Math.max(rock.radius, 34);
+      rock.isBioNest = true;
+      chosenIds.push(rock.id);
+    }
+
+    return [
+      {
+        id: `${key}-bio-swarmer`,
+        species: 'ASTEROID_SWARMER',
+        seed: spawnSeed,
+        count: nestCount,
+        hostBeltId: primaryBelt.id,
+        hostAsteroidIds: chosenIds,
+      },
+    ];
+  }
+
+  // Aether Jellies (2-5 per spawn)
+  return [
+    {
+      id: `${key}-bio-jelly`,
+      species: 'AETHER_JELLY',
+      seed: spawnSeed,
+      count: bioRng.int(2, 5),
+    },
+  ];
+}
+
+/**
+ * Deterministic generator for Rare Cosmic Phenomena (~5% base chance per eligible sector at phenomenaRarity = 1.0):
+ * - Supernova Remnants (Void / Exotic Remnant sectors)
+ * - Magnetars (Exotic Neutron Star sectors) & Ion Storms (dense/volatile Nebula cores or Exotic Remnant sectors)
+ * - Proto-Planetary Accretion Disks (young O, B, or A main-sequence primary stars)
+ */
+function rollCosmicPhenomena(
+  sectorSeed: number,
+  key: string,
+  sectorName: string,
+  kind: SectorKind,
+  regionKind: GalacticRegionKind,
+  stars: StarData[],
+  nebula: NebulaRegionInfo,
+  phenomenaRarity: number,
+): SectorPhenomenonData[] {
+  if (phenomenaRarity <= 0.001) return [];
+
+  const eligible: Array<{ kind: CosmicPhenomenonKind; chance: number }> = [];
+  const primaryStar = stars[0];
+
+  const isYoungMassiveStar =
+    primaryStar !== undefined &&
+    primaryStar.objectKind === 'MAIN_SEQUENCE' &&
+    (primaryStar.spectralClass === 'O' ||
+      primaryStar.spectralClass === 'B' ||
+      primaryStar.spectralClass === 'A');
+
+  if (isYoungMassiveStar) {
+    eligible.push({ kind: 'PROTO_PLANETARY_DISK', chance: 0.055 });
+  }
+
+  const isNeutronExotic =
+    kind === 'EXOTIC_SYSTEM' && primaryStar?.objectKind === 'NEUTRON_STAR';
+  if (isNeutronExotic) {
+    eligible.push({ kind: 'MAGNETAR', chance: 0.09 });
+  }
+
+  const isVoidOrRemnant =
+    kind === 'DEEP_SPACE' ||
+    kind === 'EXOTIC_SYSTEM' ||
+    regionKind === 'GALACTIC_VOID';
+  if (isVoidOrRemnant) {
+    eligible.push({ kind: 'SUPERNOVA_REMNANT', chance: 0.05 });
+  }
+
+  // Only dense, volatile nebula cores (intensity >= 0.72) or non-neutron exotic remnants can host Ion Storms
+  const isDenseNebulaCoreOrRemnant =
+    (nebula.isNebula && nebula.intensity >= 0.72) || kind === 'EXOTIC_SYSTEM';
+  if (isDenseNebulaCoreOrRemnant && !isNeutronExotic) {
+    eligible.push({ kind: 'ION_STORM', chance: 0.05 });
+  }
+
+  if (eligible.length === 0) return [];
+
+  const rng = new SeededRng((sectorSeed ^ 0x5048454e) >>> 0);
+  const candidate = rng.pick(eligible);
+  const effectiveChance = Math.min(0.75, candidate.chance * phenomenaRarity);
+  if (rng.next() >= effectiveChance) {
+    return [];
+  }
+
+  const phenSeed = rng.int(1, 0x7fffffff);
+
+  if (candidate.kind === 'SUPERNOVA_REMNANT') {
+    const angle = rng.range(0, Math.PI * 2);
+    const dist =
+      stars.length === 0 ? rng.range(1350, 5200) : rng.range(4200, 6500);
+    const outerRadius = rng.range(1550, 2150);
+    return [
+      {
+        id: `${key}-phen-snr`,
+        kind: 'SUPERNOVA_REMNANT',
+        name: `${sectorName} Remnant`,
+        x: Math.cos(angle) * dist,
+        y: Math.sin(angle) * dist,
+        innerRadius: rng.range(28, 40),
+        outerRadius,
+        scanRadius: outerRadius + 780,
+        seed: phenSeed,
+        primaryColor: '#38BDF8',
+        secondaryColor: '#E879F9',
+        accentColor: '#F59E0B',
+        pulsePeriod: rng.range(5.2, 7.6),
+        pulsePhase: rng.range(0, Math.PI * 2),
+        maxPulseRadius: outerRadius * 1.15,
+      },
+    ];
+  }
+
+  if (candidate.kind === 'MAGNETAR' && primaryStar) {
+    return [
+      {
+        id: `${key}-phen-magnetar`,
+        kind: 'MAGNETAR',
+        name: `${sectorName} Magnetar`,
+        x: 0,
+        y: 0,
+        innerRadius: primaryStar.radius,
+        outerRadius: 520,
+        scanRadius: 2300,
+        seed: phenSeed,
+        hostStarId: primaryStar.id,
+        primaryColor: '#C084FC',
+        secondaryColor: '#38BDF8',
+        accentColor: '#F472B6',
+        pulsePeriod: rng.range(7.2, 9.8),
+        pulsePhase: rng.range(0, 1),
+        maxPulseRadius: 9600,
+      },
+    ];
+  }
+
+  if (candidate.kind === 'ION_STORM') {
+    const angle = rng.range(0, Math.PI * 2);
+    const dist =
+      stars.length === 0 ? rng.range(1600, 5600) : rng.range(3100, 6400);
+    const outerRadius = rng.range(1050, 1480);
+    return [
+      {
+        id: `${key}-phen-ionstorm`,
+        kind: 'ION_STORM',
+        name: `${sectorName} Ion Storm`,
+        x: Math.cos(angle) * dist,
+        y: Math.sin(angle) * dist,
+        innerRadius: rng.range(210, 320),
+        outerRadius,
+        scanRadius: outerRadius + 820,
+        seed: phenSeed,
+        primaryColor: '#A855F7',
+        secondaryColor: '#38BDF8',
+        accentColor: '#F59E0B',
+        pulsePeriod: rng.range(7.8, 10.6),
+        pulsePhase: rng.range(0, 1),
+        maxPulseRadius: rng.range(6800, 8600),
+      },
+    ];
+  }
+
+  // PROTO_PLANETARY_DISK around young O/B/A star
+  const hostStar = primaryStar;
+  const innerRadius = Math.max(540, (hostStar?.radius ?? 280) * 2.05);
+  const outerRadius = rng.range(2350, 3350);
+  return [
+    {
+      id: `${key}-phen-protodisk`,
+      kind: 'PROTO_PLANETARY_DISK',
+      name: `${sectorName} Accretion Disk`,
+      x: 0,
+      y: 0,
+      innerRadius,
+      outerRadius,
+      scanRadius: outerRadius + 680,
+      seed: phenSeed,
+      hostStarId: hostStar?.id,
+      primaryColor: '#F59E0B',
+      secondaryColor: '#38BDF8',
+      accentColor: '#FDE68A',
+      pulsePeriod: rng.range(18, 28),
+      pulsePhase: rng.range(0, Math.PI * 2),
+      maxPulseRadius: outerRadius,
+      planetesimalCount: rng.int(30, 46),
+    },
+  ];
+}
+
+/**
+ * Deterministic generator for periodic Eccentric Comets (~8% base chance per star system, scaled by phenomenaRarity).
+ * Sweeps along an elongated Keplerian ellipse from close perihelion out toward the 14,000 u hex perimeter
+ * while staying safely inside the ~12,124 u flat-top hex apothem.
+ */
+function rollEccentricComets(
+  sectorSeed: number,
+  key: string,
+  sectorName: string,
+  kind: SectorKind,
+  stars: StarData[],
+  phenomenaRarity: number,
+): EccentricCometData[] {
+  if (phenomenaRarity <= 0.001 || kind === 'DEEP_SPACE' || stars.length === 0) {
+    return [];
+  }
+
+  const rng = new SeededRng((sectorSeed ^ 0x434f4d54) >>> 0);
+  const effectiveChance = Math.min(0.65, 0.08 * phenomenaRarity);
+  if (rng.next() >= effectiveChance) return [];
+
+  const primaryRadius = stars[0]?.radius ?? 220;
+  const eccentricity = rng.range(0.64, 0.75);
+  const maxSafeSemiMajor = 10750 / (1 + eccentricity);
+  const minSafeSemiMajor = Math.max(1220, primaryRadius * 3.3) / (1 - eccentricity);
+  const lowA = Math.min(maxSafeSemiMajor - 250, Math.max(5200, minSafeSemiMajor));
+  const highA = Math.max(lowA + 150, Math.min(6350, maxSafeSemiMajor));
+  const semiMajorAxis = rng.range(lowA, highA);
+
+  const codeLetter = String.fromCharCode(65 + rng.int(0, 25));
+  const codeNum = rng.int(11, 98);
+  const ionPalette = ['#38BDF8', '#7DD3FC', '#67E8F9', '#60A5FA'];
+  const dustPalette = ['#E0F2FE', '#FDE68A', '#F8FAFC', '#FED7AA'];
+
+  return [
+    {
+      id: `${key}-comet-0`,
+      name: `Comet ${sectorName.split('-')[0]} ${codeLetter}${codeNum}`,
+      seed: rng.int(1, 0x7fffffff),
+      semiMajorAxis,
+      eccentricity,
+      periapsisAngle: rng.range(0, Math.PI * 2),
+      orbitalPeriod: rng.range(76, 114),
+      initialMeanAnomaly: rng.range(0, Math.PI * 2),
+      orbitDirection: rng.chance(0.55) ? 1 : -1,
+      nucleusRadius: rng.range(16, 23),
+      ionColor: rng.pick(ionPalette),
+      dustColor: rng.pick(dustPalette),
+    },
+  ];
+}
+
+/**
  * Pure deterministic sector generator (called lazily on demand).
  */
 export function generateSector(
   globalSeed: string,
   gridX: number,
   gridY: number,
+  galaxyConfig?: GalaxyConfig,
 ): SectorData {
+  const effectiveConfig = galaxyConfig ?? createDefaultGalaxyConfig(globalSeed);
   const seed = deriveSectorSeed(globalSeed, gridX, gridY);
   const rng = new SeededRng(seed);
   const key = sectorKey(gridX, gridY);
 
-  const { regionKind, nebula } = sampleGalacticFields(globalSeed, gridX, gridY);
+  const { regionKind, macroField, nebula } = sampleGalacticFields(
+    globalSeed,
+    gridX,
+    gridY,
+    effectiveConfig,
+  );
 
-  const cx = (UNIVERSE_GRID_SIZE - 1) * 0.5;
-  const distFromCenter = Math.hypot(gridX - cx, gridY - cx);
-  const isEdgeZone = distFromCenter >= 12.0;
+  // Outer galactic fringes & deep intergalactic voids yield higher exotic remnant rates anywhere in space
+  const isDeepFringe = macroField < 0.43;
 
-  let singleChance = 0.56;
-  let multiChance = 0.11;
-  let exoticChance = 0.03;
+  let baseSingle = 0.56;
+  let baseMulti = 0.11;
+  let baseExotic = 0.03;
 
   if (regionKind === 'STAR_CLUSTER') {
-    singleChance = 0.62;
-    multiChance = 0.21;
-    exoticChance = isEdgeZone ? 0.05 : 0.02;
+    baseSingle = 0.62;
+    baseMulti = 0.21;
+    baseExotic = isDeepFringe ? 0.05 : 0.025;
   } else if (regionKind === 'GALACTIC_VOID') {
-    singleChance = 0.26;
-    multiChance = 0.04;
-    exoticChance = isEdgeZone ? 0.2 : 0.14;
-  } else if (isEdgeZone) {
-    exoticChance = 0.1;
+    baseSingle = 0.24;
+    baseMulti = 0.04;
+    baseExotic = isDeepFringe ? 0.2 : 0.14;
+  } else if (isDeepFringe) {
+    baseExotic = 0.095;
+  }
+
+  // Apply Star Density and Exotic Remnants multipliers deterministically (exact identity at 1.0)
+  const { starDensity, exoticFrequency } = effectiveConfig;
+  let singleChance = baseSingle * starDensity;
+  let multiChance =
+    exoticFrequency <= 0.001
+      ? 0
+      : baseMulti * starDensity * exoticFrequency;
+  let exoticChance =
+    exoticFrequency <= 0.001 ? 0 : baseExotic * exoticFrequency;
+
+  const totalSystemChance = singleChance + multiChance + exoticChance;
+  const maxSystemCap = 0.96;
+  if (totalSystemChance > maxSystemCap) {
+    const norm = maxSystemCap / totalSystemChance;
+    singleChance *= norm;
+    multiChance *= norm;
+    exoticChance *= norm;
   }
 
   const kindRoll = rng.next();
@@ -661,7 +1357,12 @@ export function generateSector(
   if (kindRoll < singleChance) {
     kind = 'SINGLE_STAR';
   } else if (kindRoll < singleChance + multiChance) {
-    kind = rng.chance(0.72) ? 'BINARY_STAR' : 'TRINARY_STAR';
+    // Slightly higher trinary share when exoticFrequency is boosted (exact 0.72 binary at 1.0)
+    const binaryShare = Math.max(
+      0.56,
+      Math.min(0.82, 0.72 - (exoticFrequency - 1.0) * 0.08),
+    );
+    kind = rng.chance(binaryShare) ? 'BINARY_STAR' : 'TRINARY_STAR';
   } else if (kindRoll < singleChance + multiChance + exoticChance) {
     kind = 'EXOTIC_SYSTEM';
   } else {
@@ -752,19 +1453,28 @@ export function generateSector(
     const isExotic = kind === 'EXOTIC_SYSTEM';
     const isBlackHole = stars[0]?.objectKind === 'BLACK_HOLE';
 
-    const planetCount = isExotic
+    const basePlanetCount = isExotic
       ? rng.int(0, 3)
       : regionKind === 'STAR_CLUSTER'
         ? rng.int(3, 7)
         : rng.int(1, 7);
 
+    const { planetAbundance } = effectiveConfig;
+    const planetCount =
+      Math.abs(planetAbundance - 1.0) < 0.005
+        ? basePlanetCount
+        : Math.max(
+            isExotic ? 0 : planetAbundance < 0.55 ? 0 : 1,
+            Math.min(12, Math.round(basePlanetCount * planetAbundance)),
+          );
+
     const innerStart = isBlackHole
-      ? 3100
+      ? 3875
       : kind === 'SINGLE_STAR' || isExotic
-        ? 1300
-        : 1850;
-    const outerLimit = 8500;
-    const availableSpan = Math.max(1000, outerLimit - innerStart);
+        ? 1625
+        : 2310;
+    const outerLimit = 10625;
+    const availableSpan = Math.max(1250, outerLimit - innerStart);
     const step = availableSpan / Math.max(planetCount, 1);
 
     for (let i = 0; i < planetCount; i++) {
@@ -802,6 +1512,7 @@ export function generateSector(
           ? appearance.ringBands[appearance.ringBands.length - 1].outerScale
           : 1.5;
 
+      const planetOrdinal = ROMAN_NUMERALS[i] ?? String(i + 1);
       let farthestMoonOrbit = 0;
       for (let m = 0; m < moonCount; m++) {
         const moonOrbit =
@@ -811,7 +1522,7 @@ export function generateSector(
         farthestMoonOrbit = Math.max(farthestMoonOrbit, moonOrbit);
         moons.push({
           id: `${key}-p${i}-m${m}`,
-          name: `${name} ${ROMAN_NUMERALS[i]}${MOON_LETTERS[m]}`,
+          name: `${name} ${planetOrdinal}${MOON_LETTERS[m]}`,
           radius: rng.range(9, 17),
           orbitRadius: moonOrbit,
           orbitSpeed:
@@ -829,7 +1540,7 @@ export function generateSector(
 
       planets.push({
         id: `${key}-planet-${i}`,
-        name: `${name} ${ROMAN_NUMERALS[i]}`,
+        name: `${name} ${planetOrdinal}`,
         seed: hashStringToSeed(`${globalSeed}::PLANET::${key}::${i}`),
         category: appearance.category,
         radius: appearance.radius,
@@ -849,8 +1560,8 @@ export function generateSector(
 
     const beltChance = isExotic ? 0.45 : planetCount >= 3 ? 0.65 : 0.35;
     if (rng.chance(beltChance)) {
-      const beltCenter = rng.range(isBlackHole ? 4200 : 2800, 6900);
-      const beltHalfWidth = rng.range(240, 440);
+      const beltCenter = rng.range(isBlackHole ? 5250 : 3250, 7500);
+      const beltHalfWidth = rng.range(300, 525);
       const beltId = `${key}-belt-0`;
       const beltSeed = rng.int(1, 0x7fffffff);
       const beltOrbitSpeed = rng.range(0.008, 0.018);
@@ -890,7 +1601,7 @@ export function generateSector(
       }
 
       const angle = rng.range(0, Math.PI * 2) + i * Math.PI;
-      const dist = rng.range(1100, 5200);
+      const dist = rng.range(1375, 6500);
       const poiSeed = rng.int(1, 0x7fffffff);
 
       if (poiKind === 'ROGUE_PLANET') {
@@ -949,6 +1660,36 @@ export function generateSector(
     pois,
   );
 
+  const bioSpawns = rollBiomeSpaceborneLife(
+    seed,
+    key,
+    kind,
+    stars,
+    asteroidBelts,
+    nebula,
+    effectiveConfig.lifeRarity,
+  );
+
+  const phenomena = rollCosmicPhenomena(
+    seed,
+    key,
+    name,
+    kind,
+    regionKind,
+    stars,
+    nebula,
+    effectiveConfig.phenomenaRarity,
+  );
+
+  const comets = rollEccentricComets(
+    seed,
+    key,
+    name,
+    kind,
+    stars,
+    effectiveConfig.phenomenaRarity,
+  );
+
   return {
     key,
     gridX,
@@ -963,6 +1704,11 @@ export function generateSector(
     pois,
     tags,
     nebula,
+    bioSpawns,
+    sightedSpecies: [],
+    phenomena,
+    comets,
+    sightedPhenomena: [],
   };
 }
 
@@ -1027,12 +1773,68 @@ export function getAsteroidTransform(
 }
 
 /**
+ * Deterministic Keplerian elliptical position for an eccentric comet at worldTime.
+ * The primary star (or sector barycenter) occupies the near focus of the ellipse.
+ */
+export function getCometPosition(
+  comet: EccentricCometData,
+  focusPos: Vec2,
+  worldTime: number,
+): Vec2 {
+  const meanMotion = (Math.PI * 2) / Math.max(12, comet.orbitalPeriod);
+  let meanAnomaly =
+    (comet.initialMeanAnomaly +
+      comet.orbitDirection * worldTime * meanMotion) %
+    (Math.PI * 2);
+  if (meanAnomaly < 0) meanAnomaly += Math.PI * 2;
+
+  // Solve Kepler's equation M = E - e * sin(E) via 5 Newton-Raphson iterations
+  const e = comet.eccentricity;
+  let E = meanAnomaly + e * Math.sin(meanAnomaly);
+  for (let i = 0; i < 5; i++) {
+    const f = E - e * Math.sin(E) - meanAnomaly;
+    const fp = 1 - e * Math.cos(E);
+    E -= f / Math.max(0.05, fp);
+  }
+
+  const a = comet.semiMajorAxis;
+  const b = a * Math.sqrt(Math.max(0.01, 1 - e * e));
+  const localX = a * (Math.cos(E) - e);
+  const localY = b * Math.sin(E);
+
+  const cosW = Math.cos(comet.periapsisAngle);
+  const sinW = Math.sin(comet.periapsisAngle);
+  return {
+    x: focusPos.x + localX * cosW - localY * sinW,
+    y: focusPos.y + localX * sinW + localY * cosW,
+  };
+}
+
+/**
+ * Resolves the world center of a SectorPhenomenonData (follows host star if star-anchored).
+ */
+export function getPhenomenonPosition(
+  phenomenon: SectorPhenomenonData,
+  sector: SectorData,
+  worldTime: number,
+): Vec2 {
+  if (phenomenon.hostStarId) {
+    const hostStar = sector.stars.find((s) => s.id === phenomenon.hostStarId);
+    if (hostStar) {
+      return getStarPosition(hostStar, worldTime);
+    }
+  }
+  return { x: phenomenon.x, y: phenomenon.y };
+}
+
+/**
  * Resolves the live world position & radius of an active NavigationWaypoint in a sector.
  */
 export function resolveWaypointTarget(
   sector: SectorData,
   waypoint: NavigationWaypoint | null,
   worldTime: number,
+  phenomenaState?: SectorPhenomenaState,
 ): { pos: Vec2; radius: number } | null {
   if (!waypoint || waypoint.sectorKey !== sector.key) return null;
 
@@ -1066,6 +1868,39 @@ export function resolveWaypointTarget(
     const poi = sector.pois.find((p) => p.id === waypoint.targetId);
     if (!poi) return null;
     return { pos: { x: poi.x, y: poi.y }, radius: poi.radius };
+  }
+
+  if (waypoint.targetKind === 'COMET') {
+    const liveMatch = phenomenaState?.liveComets.find(
+      (c) => c.data.id === waypoint.targetId,
+    );
+    if (liveMatch) {
+      return {
+        pos: { x: liveMatch.x, y: liveMatch.y },
+        radius: liveMatch.data.nucleusRadius * 3.5,
+      };
+    }
+    const pool = phenomenaState?.activeComets ?? sector.comets;
+    const comet = pool.find((c) => c.id === waypoint.targetId);
+    if (!comet) return null;
+    const focus =
+      sector.stars.length === 1
+        ? getStarPosition(sector.stars[0], worldTime)
+        : { x: 0, y: 0 };
+    return {
+      pos: getCometPosition(comet, focus, worldTime),
+      radius: comet.nucleusRadius * 3.5,
+    };
+  }
+
+  if (waypoint.targetKind === 'PHENOMENON') {
+    const pool = phenomenaState?.activePhenomena ?? sector.phenomena;
+    const phen = pool.find((p) => p.id === waypoint.targetId);
+    if (!phen) return null;
+    return {
+      pos: getPhenomenonPosition(phen, sector, worldTime),
+      radius: Math.min(phen.outerRadius * 0.45, 420),
+    };
   }
 
   return null;
@@ -1152,5 +1987,83 @@ export function formatPlanetCategory(category: PlanetCategory): string {
       return 'Ice Giant';
     case 'FROZEN':
       return 'Frozen';
+  }
+}
+
+export function formatBioSpeciesName(species: BioSpeciesKind): string {
+  switch (species) {
+    case 'VOID_LEVIATHAN':
+      return 'Void Leviathan';
+    case 'CORONA_MANTA':
+      return 'Corona Manta';
+    case 'ASTEROID_SWARMER':
+      return 'Asteroid Swarmer';
+    case 'AETHER_JELLY':
+      return 'Aether Jelly';
+  }
+}
+
+export function formatBioSpeciesHabitat(species: BioSpeciesKind): string {
+  switch (species) {
+    case 'VOID_LEVIATHAN':
+      return 'Nebula Migratory Organism';
+    case 'CORONA_MANTA':
+      return 'Inner-Corona Solar Glider';
+    case 'ASTEROID_SWARMER':
+      return 'Belt Nest Boid Colony';
+    case 'AETHER_JELLY':
+      return 'Void Bio-Electric Drifter';
+  }
+}
+
+export function getBioSpeciesAccentColor(species: BioSpeciesKind): string {
+  switch (species) {
+    case 'VOID_LEVIATHAN':
+      return '#2DD4BF';
+    case 'CORONA_MANTA':
+      return '#FBBF24';
+    case 'ASTEROID_SWARMER':
+      return '#A3E635';
+    case 'AETHER_JELLY':
+      return '#C084FC';
+  }
+}
+
+export function formatPhenomenonKindName(kind: CosmicPhenomenonKind): string {
+  switch (kind) {
+    case 'SUPERNOVA_REMNANT':
+      return 'Supernova Remnant';
+    case 'MAGNETAR':
+      return 'Magnetar';
+    case 'ION_STORM':
+      return 'Ion Storm';
+    case 'PROTO_PLANETARY_DISK':
+      return 'Proto-Planetary Disk';
+  }
+}
+
+export function formatPhenomenonSubtitle(kind: CosmicPhenomenonKind): string {
+  switch (kind) {
+    case 'SUPERNOVA_REMNANT':
+      return 'Expanding Shockwave Shell & Pulsar';
+    case 'MAGNETAR':
+      return 'Hyper-Magnetized EM Pulse Star';
+    case 'ION_STORM':
+      return 'Charged Electromagnetic Gas Pocket';
+    case 'PROTO_PLANETARY_DISK':
+      return 'Luminous Dust Spiral & Planetesimals';
+  }
+}
+
+export function getPhenomenonAccentColor(kind: CosmicPhenomenonKind): string {
+  switch (kind) {
+    case 'SUPERNOVA_REMNANT':
+      return '#E879F9';
+    case 'MAGNETAR':
+      return '#C084FC';
+    case 'ION_STORM':
+      return '#A855F7';
+    case 'PROTO_PLANETARY_DISK':
+      return '#F59E0B';
   }
 }

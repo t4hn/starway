@@ -45,9 +45,33 @@ export type DeepSpacePoiKind =
   | 'COMET_CLUSTER'
   | 'DENSE_NEBULA_POCKET';
 
-export type WaypointTargetKind = 'STAR' | 'PLANET' | 'MOON' | 'POI';
+export type WaypointTargetKind =
+  | 'STAR'
+  | 'PLANET'
+  | 'MOON'
+  | 'POI'
+  | 'COMET'
+  | 'PHENOMENON';
 
-export type CardinalDirection = 'N' | 'S' | 'E' | 'W';
+export type HexDirection = 'N' | 'NE' | 'SE' | 'S' | 'SW' | 'NW';
+
+export type BioSpeciesKind =
+  | 'VOID_LEVIATHAN'
+  | 'CORONA_MANTA'
+  | 'ASTEROID_SWARMER'
+  | 'AETHER_JELLY';
+
+export type CosmicPhenomenonKind =
+  | 'SUPERNOVA_REMNANT'
+  | 'MAGNETAR'
+  | 'ION_STORM'
+  | 'PROTO_PLANETARY_DISK';
+
+export interface RadarSettings {
+  enabled: boolean;
+  showBioSignatures: boolean;
+  showPhenomena: boolean;
+}
 
 export interface Vec2 {
   x: number;
@@ -134,6 +158,8 @@ export interface PhysicalAsteroidData {
   rotationSpeed: number;
   shapeSeed: number;
   color: string;
+  /** True when this physical asteroid hosts an Asteroid Swarmer bioluminescent nest. */
+  isBioNest?: boolean;
 }
 
 export interface AsteroidBeltData {
@@ -175,6 +201,289 @@ export interface NebulaRegionInfo {
   cloudSeed: number;
 }
 
+export interface SectorBioSpawn {
+  id: string;
+  species: BioSpeciesKind;
+  seed: number;
+  count: number;
+  hostStarId?: string;
+  hostBeltId?: string;
+  hostAsteroidIds?: string[];
+}
+
+export interface LeviathanSpore {
+  x: number;
+  y: number;
+  life: number;
+  maxLife: number;
+  size: number;
+}
+
+export interface LeviathanEntity {
+  id: string;
+  species: 'VOID_LEVIATHAN';
+  x: number;
+  y: number;
+  vx: number;
+  vy: number;
+  angle: number;
+  baseSpeed: number;
+  pathOriginX: number;
+  pathOriginY: number;
+  pathAngle: number;
+  waveFreq: number;
+  waveAmp: number;
+  phase: number;
+  scale: number;
+  primaryColor: string;
+  accentColor: string;
+  segments: Vec2[];
+  spores: LeviathanSpore[];
+  sporeAccumulator: number;
+  rippleIntensity: number;
+  rippleCooldown: number;
+}
+
+export interface MantaEntity {
+  id: string;
+  species: 'CORONA_MANTA';
+  hostStarId: string;
+  /** Optional virtual orbit anchor used for debug spawns in starless sectors. */
+  anchorX?: number;
+  anchorY?: number;
+  x: number;
+  y: number;
+  vx: number;
+  vy: number;
+  angle: number;
+  orbitRadius: number;
+  orbitAngle: number;
+  orbitAngularSpeed: number;
+  orbitDir: 1 | -1;
+  radialWaveFreq: number;
+  radialWaveAmp: number;
+  phase: number;
+  bankAngle: number;
+  wingPhase: number;
+  scale: number;
+  color: string;
+  wingColor: string;
+}
+
+export interface SwarmerBoid {
+  id: string;
+  x: number;
+  y: number;
+  vx: number;
+  vy: number;
+  angle: number;
+  orbitOffsetAngle: number;
+  orbitDist: number;
+  phase: number;
+  size: number;
+}
+
+export interface SwarmerClusterEntity {
+  id: string;
+  species: 'ASTEROID_SWARMER';
+  hostBeltId: string;
+  hostAsteroidId: string;
+  nestX: number;
+  nestY: number;
+  provoked: boolean;
+  boids: SwarmerBoid[];
+  color: string;
+  glowColor: string;
+}
+
+export interface JellyEntity {
+  id: string;
+  species: 'AETHER_JELLY';
+  x: number;
+  y: number;
+  vx: number;
+  vy: number;
+  angle: number;
+  homeX: number;
+  homeY: number;
+  pulsePeriod: number;
+  pulsePhase: number;
+  contraction: number;
+  driftAngle: number;
+  turnRate: number;
+  scale: number;
+  shockCooldown: number;
+  chargeGlow: number;
+  color: string;
+  filamentColor: string;
+}
+
+export interface BioEffectRing {
+  id: number;
+  x: number;
+  y: number;
+  radius: number;
+  maxRadius: number;
+  life: number;
+  maxLife: number;
+  kind: 'LEVIATHAN_RIPPLE' | 'JELLY_SHOCKWAVE';
+  color: string;
+}
+
+export interface SectorEcologyState {
+  sectorKey: string;
+  leviathans: LeviathanEntity[];
+  mantas: MantaEntity[];
+  swarmerClusters: SwarmerClusterEntity[];
+  jellies: JellyEntity[];
+  effects: BioEffectRing[];
+  effectCounter: number;
+}
+
+export interface BioSightingEvent {
+  id: number;
+  sectorKey: string;
+  sectorName: string;
+  gridX: number;
+  gridY: number;
+  species: BioSpeciesKind;
+}
+
+export interface SectorPhenomenonData {
+  id: string;
+  kind: CosmicPhenomenonKind;
+  name: string;
+  x: number;
+  y: number;
+  /** Inner core or exclusion radius (pulsar core, magnetar star, disk inner edge). */
+  innerRadius: number;
+  /** Outer visible extent (shockwave shell, storm radius, accretion disk outer edge). */
+  outerRadius: number;
+  /** Proximity distance from center that logs the phenomenon as sighted. */
+  scanRadius: number;
+  /** Deterministic structural seed for filaments, planetesimals, and phase offsets. */
+  seed: number;
+  /** Optional host star ID for star-anchored Magnetars or Proto-Planetary Disks. */
+  hostStarId?: string;
+  primaryColor: string;
+  secondaryColor: string;
+  accentColor: string;
+  /** Pulse cadence in seconds (Magnetar / Ion Storm) or swirl/expansion rate. */
+  pulsePeriod: number;
+  pulsePhase: number;
+  /** Maximum reach of EM pulse rings across the sector. */
+  maxPulseRadius: number;
+  /** Embedded rocky planetesimal count (for Proto-Planetary Accretion Disks). */
+  planetesimalCount?: number;
+}
+
+export interface EccentricCometData {
+  id: string;
+  name: string;
+  seed: number;
+  /** Semi-major axis in world units. */
+  semiMajorAxis: number;
+  /** Eccentricity e in [0.62..0.76], focus at primary star / barycenter. */
+  eccentricity: number;
+  /** Argument of periapsis (ellipse orientation angle in radians). */
+  periapsisAngle: number;
+  /** Full Keplerian orbital period in seconds. */
+  orbitalPeriod: number;
+  /** Initial mean anomaly at worldTime = 0. */
+  initialMeanAnomaly: number;
+  orbitDirection: 1 | -1;
+  nucleusRadius: number;
+  ionColor: string;
+  dustColor: string;
+}
+
+export interface LiveCometState {
+  data: EccentricCometData;
+  x: number;
+  y: number;
+  vx: number;
+  vy: number;
+  starDist: number;
+  /** Normalized [0..1] intensity peaking near perihelion. */
+  perihelionFactor: number;
+  /** Unit vector pointing directly away from the primary star. */
+  tailDirX: number;
+  tailDirY: number;
+  ionTailLength: number;
+  dustTailLength: number;
+}
+
+export interface SolarFlareEvent {
+  id: string;
+  starId: string;
+  starX: number;
+  starY: number;
+  starRadius: number;
+  /** Coronal eruption center angle (radians). */
+  angle: number;
+  /** Angular half-span of the magnetic plasma loop (radians). */
+  angularHalfSpan: number;
+  /** Radial arch height above star photosphere in world units. */
+  maxHeight: number;
+  /** Lifecycle progress [0..1]. */
+  progress: number;
+  /** Smooth visual & physical envelope [0..1]. */
+  intensity: number;
+  color: string;
+  coreColor: string;
+}
+
+export interface EmPulseWave {
+  id: string;
+  sourceId: string;
+  sourceKind: 'MAGNETAR' | 'ION_STORM';
+  originX: number;
+  originY: number;
+  /** Current expanding wave radius in world units. */
+  radius: number;
+  maxRadius: number;
+  /** Radial thickness of the active electromagnetic interference front. */
+  bandWidth: number;
+  intensity: number;
+  color: string;
+}
+
+export interface PhenomenonSightingEvent {
+  id: number;
+  sectorKey: string;
+  sectorName: string;
+  gridX: number;
+  gridY: number;
+  kind: CosmicPhenomenonKind;
+  name: string;
+}
+
+export interface SectorPhenomenaState {
+  sectorKey: string;
+  /** Active sector phenomena (procedural + any debug-spawned previews). */
+  activePhenomena: SectorPhenomenonData[];
+  /** Active eccentric comets (procedural + any debug-spawned previews). */
+  activeComets: EccentricCometData[];
+  /** Live evaluated comet transforms & dynamic anti-solar tails for current worldTime. */
+  liveComets: LiveCometState[];
+  /** Currently erupting directional solar flares on active M, K, and B stars. */
+  solarFlares: SolarFlareEvent[];
+  /** Currently expanding electromagnetic pulse waves from Magnetars & Ion Storms. */
+  emPulses: EmPulseWave[];
+  /** Normalized [0..1] hull heat shimmer when flying through an active solar flare. */
+  flareShimmerIntensity: number;
+  /** Normalized [0..1] electromagnetic radar interference intensity. */
+  emInterferenceIntensity: number;
+  /** True while the corner Minimap Radar should display the EM INTERFERENCE badge. */
+  emInterferenceActive: boolean;
+  /** Deterministic phase seed for flickering radar ghost blips. */
+  ghostSeed: number;
+  /** Tracks active EM pulse cycle signature for subtle audio emission cues. */
+  lastEmPulseSignature: string;
+  /** Cycles through debug phenomenon showcases in Flight Options. */
+  debugCycleIndex: number;
+}
+
 export interface SectorData {
   key: string;
   gridX: number;
@@ -189,6 +498,16 @@ export interface SectorData {
   pois: DeepSpacePoiData[];
   tags: SystemMetadataTag[];
   nebula: NebulaRegionInfo;
+  /** Deterministic rare spaceborne life blueprints for this sector (~8% of sectors overall). */
+  bioSpawns: SectorBioSpawn[];
+  /** Species sighted within sensor/visual range (< 1,000 u) in this sector. */
+  sightedSpecies: BioSpeciesKind[];
+  /** Deterministic rare cosmic phenomena in this sector (~5% base chance per eligible sector, scaled by phenomenaRarity). */
+  phenomena: SectorPhenomenonData[];
+  /** Deterministic periodic eccentric comets (~8% base chance per star system, scaled by phenomenaRarity). */
+  comets: EccentricCometData[];
+  /** Cosmic phenomena registered via proximity scan in this sector. */
+  sightedPhenomena: CosmicPhenomenonKind[];
 }
 
 export interface ShipState {
@@ -220,7 +539,7 @@ export interface ShipState {
 
 export interface WarpEvent {
   id: number;
-  direction: CardinalDirection;
+  direction: HexDirection;
   fromGridX: number;
   fromGridY: number;
   toGridX: number;
@@ -253,24 +572,70 @@ export interface SimulationInput {
   cruiseToggleJustPressed: boolean;
 }
 
+export interface SectorBookmark {
+  sectorKey: string;
+  gridX: number;
+  gridY: number;
+  label: string;
+  createdAt: number;
+}
+
+export interface GalaxyConfig {
+  seed: string;
+  /** Scales star system prevalence vs deep space (0.25 to 2.0, default 1.0). */
+  starDensity: number;
+  /** Scales nebula cloud prevalence and richness (0.0 to 2.0, default 1.0). */
+  nebulaCoverage: number;
+  /** Scales binary/trinary stars, White Dwarfs, Neutron Stars, and Black Holes (0.0 to 2.5, default 1.0). */
+  exoticFrequency: number;
+  /** Scales rare cosmic phenomena & eccentric comet frequency (0.0 disables them; 3.0 is volatile, default 1.0). */
+  phenomenaRarity: number;
+  /** Scales spaceborne life encounter rate (0.0 disables life; 3.0 is ~3x frequent, default 1.0). */
+  lifeRarity: number;
+  /** Scales average planet count per system (0.4 to 1.8, default 1.0). */
+  planetAbundance: number;
+}
+
 export interface UniverseState {
   globalSeed: string;
-  gridSize: number;
+  galaxyConfig: GalaxyConfig;
   sectorSize: number;
   halfSector: number;
+  sectorHexRadius: number;
+  sectorApothem: number;
   worldTime: number;
   currentGridX: number;
   currentGridY: number;
   ship: ShipState;
   /** Active user-selected Navigation Waypoint in the current sector (cleared on sector warp). */
   activeWaypoint: NavigationWaypoint | null;
-  /** Lazily generated & cached sectors (populated on-demand as sectors are scanned or visited). */
+  /** Lazily generated & cached sectors keyed by "x,y" across any integer coordinate. */
   sectors: Record<string, SectorData>;
-  /** Sparse discovery map; absent keys are 'UNEXPLORED'. */
+  /** Sparse discovery map keyed by "x,y"; absent keys are 'UNEXPLORED'. */
   discovery: Record<string, DiscoveryState>;
+  /** User-pinned sector bookmarks keyed by "x,y". */
+  bookmarks: Record<string, SectorBookmark>;
+  /** Persisted biological sightings keyed by "x,y". */
+  bioSightings: Record<string, BioSpeciesKind[]>;
+  /** Persisted cosmic phenomenon sightings keyed by "x,y". */
+  phenomenonSightings: Record<string, CosmicPhenomenonKind[]>;
+  /** Live autonomous spaceborne ecosystem for the currently occupied sector. */
+  ecology: SectorEcologyState;
+  /** Live dynamic cosmic phenomena, comets, flares, and EM interference state. */
+  phenomenaState: SectorPhenomenaState;
+  /** Most recent first-time species sighting event for UI/audio feedback. */
+  lastBioSightingEvent: BioSightingEvent | null;
+  /** Most recent first-time cosmic phenomenon proximity sighting event. */
+  lastPhenomenonSightingEvent: PhenomenonSightingEvent | null;
+  /** Normalized [0..1] bio-electric static flicker on the corner Minimap Radar. */
+  radarStaticIntensity: number;
+  /** Incremented whenever an Aether Jelly discharges a bio-electric shockwave. */
+  bioPulseCounter: number;
+  /** Incremented whenever a nearby Magnetar or Ion Storm sweeps the ship with an EM pulse. */
+  emPulseCounter: number;
   lastWarpEvent: WarpEvent | null;
   warpFlashAlpha: number;
-  warpFlashDirection: CardinalDirection | null;
+  warpFlashDirection: HexDirection | null;
   warpFlashBlocked: boolean;
   cameraZoom: number;
   cameraShake: number;

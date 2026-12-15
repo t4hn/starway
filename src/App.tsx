@@ -4,10 +4,15 @@
  */
 
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { Flame, Volume2, VolumeX } from 'lucide-react';
+import { Flame, Volume2, VolumeX, Zap } from 'lucide-react';
 import { renderUniverse } from './canvas/renderer';
-import { AppDrawer, JoystickSide } from './components/AppDrawer';
+import {
+  AppDrawer,
+  JoystickSide,
+  RadarFilterKey,
+} from './components/AppDrawer';
 import { MinimapRadar } from './components/MinimapRadar';
+import { NewGalaxyModal } from './components/NewGalaxyModal';
 import { SectorChartModal } from './components/SectorChartModal';
 import { SystemMapModal } from './components/SystemMapModal';
 import { TouchControls } from './components/TouchControls';
@@ -16,13 +21,24 @@ import {
   advanceWorldTimeOnly,
   createUniverseState,
   DEFAULT_SEED,
+  getCurrentSector,
+  getDiscoveryState,
   loadUniverseFromStorage,
   saveUniverseToStorage,
   updateSimulation,
 } from './simulation/engine';
-import { generateReadableSeed } from './simulation/prng';
+import { spawnDebugBioNearShip } from './simulation/ecology';
+import { spawnDebugPhenomenaNearShip } from './simulation/phenomena';
 import {
+  detectGalaxyPreset,
+  formatBioSpeciesName,
+  formatPhenomenonKindName,
+  sectorKey,
+} from './simulation/worldGen';
+import {
+  GalaxyConfig,
   NavigationWaypoint,
+  RadarSettings,
   UniverseState,
   WarpEvent,
 } from './types/universe';
@@ -31,6 +47,8 @@ type GameScreen = 'TITLE_MENU' | 'PLAYING';
 
 const JOYSTICK_SIDE_STORAGE_KEY = 'helios_drift_joystick_side_v1';
 const SHOW_MINIMAP_STORAGE_KEY = 'helios_drift_show_minimap_v1';
+const RADAR_BIO_STORAGE_KEY = 'helios_drift_radar_bio_v1';
+const RADAR_PHENOMENA_STORAGE_KEY = 'helios_drift_radar_phenomena_v1';
 
 interface CockpitSnapshot {
   cruiseActive: boolean;
@@ -39,6 +57,8 @@ interface CockpitSnapshot {
   seed: string;
   orbitSyncPlanetName: string | null;
   thermalHeat: number;
+  emInterferenceActive: boolean;
+  flareShimmerIntensity: number;
 }
 
 interface ToastMessage {
@@ -55,6 +75,8 @@ function buildCockpitSnapshot(state: UniverseState): CockpitSnapshot {
     seed: state.globalSeed,
     orbitSyncPlanetName: state.ship.orbitSyncPlanetName,
     thermalHeat: state.ship.thermalHeat,
+    emInterferenceActive: state.phenomenaState.emInterferenceActive,
+    flareShimmerIntensity: state.phenomenaState.flareShimmerIntensity,
   };
 }
 
@@ -68,15 +90,26 @@ function loadSavedJoystickSide(): JoystickSide {
   return 'right';
 }
 
-function loadSavedShowMinimap(): boolean {
+function loadSavedRadarSettings(): RadarSettings {
+  let enabled = true;
+  let showBioSignatures = true;
+  let showPhenomena = true;
   try {
-    const val = window.localStorage.getItem(SHOW_MINIMAP_STORAGE_KEY);
-    if (val === 'false') return false;
-    if (val === 'true') return true;
+    const enabledVal = window.localStorage.getItem(SHOW_MINIMAP_STORAGE_KEY);
+    if (enabledVal === 'false') enabled = false;
+    else if (enabledVal === 'true') enabled = true;
+
+    const bioVal = window.localStorage.getItem(RADAR_BIO_STORAGE_KEY);
+    if (bioVal === 'false') showBioSignatures = false;
+    else if (bioVal === 'true') showBioSignatures = true;
+
+    const phenVal = window.localStorage.getItem(RADAR_PHENOMENA_STORAGE_KEY);
+    if (phenVal === 'false') showPhenomena = false;
+    else if (phenVal === 'true') showPhenomena = true;
   } catch {
     // Ignore storage errors
   }
-  return true;
+  return { enabled, showBioSignatures, showPhenomena };
 }
 
 export default function App() {
@@ -117,10 +150,13 @@ export default function App() {
   const [drawerOpen, setDrawerOpen] = useState<boolean>(false);
   const [mapOpen, setMapOpen] = useState<boolean>(false);
   const [systemMapOpen, setSystemMapOpen] = useState<boolean>(false);
+  const [galaxyModalOpen, setGalaxyModalOpen] = useState<boolean>(false);
   const [joystickSide, setJoystickSide] = useState<JoystickSide>(
     loadSavedJoystickSide,
   );
-  const [showMinimap, setShowMinimap] = useState<boolean>(loadSavedShowMinimap);
+  const [radarSettings, setRadarSettings] = useState<RadarSettings>(
+    loadSavedRadarSettings,
+  );
   const [activeWaypoint, setActiveWaypoint] =
     useState<NavigationWaypoint | null>(universeRef.current.activeWaypoint);
   const [muted, setMuted] = useState<boolean>(false);
@@ -141,14 +177,23 @@ export default function App() {
   mapOpenRef.current = mapOpen;
   const systemMapOpenRef = useRef<boolean>(systemMapOpen);
   systemMapOpenRef.current = systemMapOpen;
+  const galaxyModalOpenRef = useRef<boolean>(galaxyModalOpen);
+  galaxyModalOpenRef.current = galaxyModalOpen;
   const lastHandledEventIdRef = useRef<number>(
     universeRef.current.lastWarpEvent?.id ?? 0,
+  );
+  const lastHandledBioSightingIdRef = useRef<number>(
+    universeRef.current.lastBioSightingEvent?.id ?? 0,
+  );
+  const lastHandledPhenomenonSightingIdRef = useRef<number>(
+    universeRef.current.lastPhenomenonSightingEvent?.id ?? 0,
   );
   const lastAsteroidBumpRef = useRef<number>(
     universeRef.current.asteroidBumpCounter,
   );
+  const lastBioPulseRef = useRef<number>(universeRef.current.bioPulseCounter);
+  const lastEmPulseRef = useRef<number>(universeRef.current.emPulseCounter);
   const toastTimerRef = useRef<number | null>(null);
-  const seedEntropyRef = useRef<number>(Date.now());
 
   const getLiveState = useCallback(() => universeRef.current, []);
 
@@ -167,8 +212,8 @@ export default function App() {
     (evt: WarpEvent) => {
       if (evt.blocked) {
         showToast({
-          title: `OUTER RIM BOUNDARY (${evt.toGridX}, ${evt.toGridY})`,
-          subtitle: 'Edge of charted 32×32 galaxy',
+          title: `NAVIGATION LOCK (${evt.toGridX}, ${evt.toGridY})`,
+          subtitle: 'Sector transition blocked',
           tone: 'warning',
         });
       } else {
@@ -201,14 +246,31 @@ export default function App() {
 
   const handleToggleMinimap = useCallback(() => {
     spaceAudio.playUiTick();
-    setShowMinimap((prev) => {
-      const next = !prev;
+    setRadarSettings((prev) => {
+      const enabled = !prev.enabled;
       try {
-        window.localStorage.setItem(SHOW_MINIMAP_STORAGE_KEY, String(next));
+        window.localStorage.setItem(SHOW_MINIMAP_STORAGE_KEY, String(enabled));
       } catch {
         // Ignore storage errors
       }
-      return next;
+      return { ...prev, enabled };
+    });
+  }, []);
+
+  const handleToggleRadarFilter = useCallback((key: RadarFilterKey) => {
+    spaceAudio.playUiTick();
+    setRadarSettings((prev) => {
+      const nextVal = !prev[key];
+      const storageKey =
+        key === 'showBioSignatures'
+          ? RADAR_BIO_STORAGE_KEY
+          : RADAR_PHENOMENA_STORAGE_KEY;
+      try {
+        window.localStorage.setItem(storageKey, String(nextVal));
+      } catch {
+        // Ignore storage errors
+      }
+      return { ...prev, [key]: nextVal };
     });
   }, []);
 
@@ -231,6 +293,45 @@ export default function App() {
     universeRef.current = updated;
     setActiveWaypoint(wp);
     setOverlaySnapshot(updated);
+  }, []);
+
+  const handleToggleBookmark = useCallback((gridX: number, gridY: number) => {
+    const current = universeRef.current;
+    const disc = getDiscoveryState(current.discovery, gridX, gridY);
+    if (disc !== 'VISITED' && disc !== 'SCANNED') return;
+
+    const key = sectorKey(gridX, gridY);
+    const nextBookmarks = { ...current.bookmarks };
+    if (nextBookmarks[key]) {
+      delete nextBookmarks[key];
+    } else {
+      const sector = current.sectors[key];
+      let label = `Sector (${gridX}, ${gridY})`;
+      if (disc === 'VISITED' && sector) {
+        label = sector.name;
+      } else if (sector) {
+        if (sector.kind === 'EXOTIC_SYSTEM') label = 'Exotic Signature';
+        else if (sector.stars.length > 0) label = 'Stellar Signature';
+        else if (sector.nebula.isNebula) label = 'Nebula Cloud';
+        else label = 'Deep Space';
+      }
+      nextBookmarks[key] = {
+        sectorKey: key,
+        gridX,
+        gridY,
+        label,
+        createdAt: Date.now(),
+      };
+    }
+
+    spaceAudio.playUiTick();
+    const updated: UniverseState = {
+      ...current,
+      bookmarks: nextBookmarks,
+    };
+    universeRef.current = updated;
+    setOverlaySnapshot(updated);
+    saveUniverseToStorage(updated);
   }, []);
 
   const handleToggleCruise = useCallback(() => {
@@ -302,26 +403,124 @@ export default function App() {
     [showToast],
   );
 
-  const applyNewUniverseSeed = useCallback((newSeed: string) => {
+  const applyGalaxyConfig = useCallback(
+    (config: GalaxyConfig, launchIntoFlight: boolean) => {
+      if (launchIntoFlight) {
+        spaceAudio.playLaunch();
+      } else {
+        spaceAudio.playUiTick();
+      }
+      const fresh = createUniverseState(config);
+      universeRef.current = fresh;
+      lastHandledEventIdRef.current = 0;
+      lastHandledBioSightingIdRef.current = 0;
+      lastHandledPhenomenonSightingIdRef.current = 0;
+      lastAsteroidBumpRef.current = 0;
+      lastBioPulseRef.current = 0;
+      lastEmPulseRef.current = 0;
+      inputRef.current.cruiseToggleQueued = false;
+      saveUniverseToStorage(fresh);
+      setHasSavedProgress(false);
+      setActiveWaypoint(null);
+      setCockpit(buildCockpitSnapshot(fresh));
+      setOverlaySnapshot(fresh);
+      setGalaxyModalOpen(false);
+      setDrawerOpen(false);
+      if (launchIntoFlight) {
+        setMapOpen(false);
+        setSystemMapOpen(false);
+        setScreen('PLAYING');
+        const preset = detectGalaxyPreset(fresh.galaxyConfig);
+        showToast(
+          {
+            title: `NEW GALAXY · ${fresh.globalSeed}`,
+            subtitle: `${preset ? preset.label : 'Custom Rules'} · Sector (16, 16)`,
+            tone: 'info',
+          },
+          2600,
+        );
+      } else {
+        setToastVisible(false);
+      }
+    },
+    [showToast],
+  );
+
+  const applyNewUniverseSeed = useCallback(
+    (newSeed: string) => {
+      applyGalaxyConfig(
+        {
+          ...universeRef.current.galaxyConfig,
+          seed: newSeed,
+        },
+        false,
+      );
+    },
+    [applyGalaxyConfig],
+  );
+
+  const handleOpenNewGalaxyModal = useCallback(() => {
     spaceAudio.playUiTick();
-    const fresh = createUniverseState(newSeed);
-    universeRef.current = fresh;
-    lastHandledEventIdRef.current = 0;
-    lastAsteroidBumpRef.current = 0;
-    inputRef.current.cruiseToggleQueued = false;
-    saveUniverseToStorage(fresh);
-    setHasSavedProgress(false);
-    setActiveWaypoint(null);
-    setCockpit(buildCockpitSnapshot(fresh));
-    setOverlaySnapshot(fresh);
-    setToastVisible(false);
+    setOverlaySnapshot(universeRef.current);
+    setGalaxyModalOpen(true);
   }, []);
 
-  const handleGenerateNewSeed = useCallback(() => {
-    seedEntropyRef.current += 7919 + (Date.now() % 1000);
-    const nextSeed = generateReadableSeed(seedEntropyRef.current);
-    applyNewUniverseSeed(nextSeed);
-  }, [applyNewUniverseSeed]);
+  const handleCancelNewGalaxyModal = useCallback(() => {
+    spaceAudio.playUiTick();
+    setGalaxyModalOpen(false);
+  }, []);
+
+  const handleLaunchNewGalaxy = useCallback(
+    (config: GalaxyConfig) => {
+      applyGalaxyConfig(config, true);
+    },
+    [applyGalaxyConfig],
+  );
+
+  const handleDebugSpawnBioNearShip = useCallback(() => {
+    const current = universeRef.current;
+    const sector = getCurrentSector(current);
+    const nextEcology = spawnDebugBioNearShip(
+      current.ecology,
+      sector,
+      current.ship,
+      current.worldTime,
+    );
+    const updated: UniverseState = {
+      ...current,
+      ecology: nextEcology,
+    };
+    universeRef.current = updated;
+    setOverlaySnapshot(updated);
+    setDrawerOpen(false);
+    spaceAudio.playBioSighting();
+    showToast(
+      {
+        title: 'DEBUG BIO SPAWN · 4 SPECIES NEARBY',
+        subtitle: 'Leviathan NW · Mantas NE · Swarmers SE · Jellies SW',
+        tone: 'info',
+      },
+      3000,
+    );
+  }, [showToast]);
+
+  const handleDebugSpawnPhenomenaNearShip = useCallback(() => {
+    const { nextState, spawnedLabel } = spawnDebugPhenomenaNearShip(
+      universeRef.current,
+    );
+    universeRef.current = nextState;
+    setOverlaySnapshot(nextState);
+    setDrawerOpen(false);
+    spaceAudio.playPhenomenonSighting();
+    showToast(
+      {
+        title: `DEBUG PREVIEW · ${spawnedLabel.toUpperCase()}`,
+        subtitle: 'Tap again in Options to cycle · Open System Map to lock comet',
+        tone: 'info',
+      },
+      3200,
+    );
+  }, [showToast]);
 
   const handleJoystickVector = useCallback((x: number, y: number) => {
     inputRef.current.joyX = x;
@@ -337,9 +536,9 @@ export default function App() {
     inputRef.current.shiftBoostHeld = held;
   }, []);
 
-  // Enter / Space shortcut to start from Title Screen
+  // Enter / Space shortcut to start from Title Screen (paused while galaxy modal is open)
   useEffect(() => {
-    if (screen !== 'TITLE_MENU') return;
+    if (screen !== 'TITLE_MENU' || galaxyModalOpen) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.code === 'Enter' || e.code === 'Space') {
         e.preventDefault();
@@ -348,7 +547,7 @@ export default function App() {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [screen, handleLaunchGame]);
+  }, [screen, galaxyModalOpen, handleLaunchGame]);
 
   // Canvas resize observer with crisp devicePixelRatio scaling
   useEffect(() => {
@@ -429,7 +628,10 @@ export default function App() {
       const isPlaying = screenRef.current === 'PLAYING';
       const systemMapActive = systemMapOpenRef.current;
       const overlayActive =
-        mapOpenRef.current || drawerOpenRef.current || systemMapActive;
+        mapOpenRef.current ||
+        drawerOpenRef.current ||
+        systemMapActive ||
+        galaxyModalOpenRef.current;
       const controlsActive = isPlaying && !overlayActive;
 
       const inp = inputRef.current;
@@ -464,6 +666,53 @@ export default function App() {
       if (nextState.asteroidBumpCounter !== lastAsteroidBumpRef.current) {
         lastAsteroidBumpRef.current = nextState.asteroidBumpCounter;
         spaceAudio.playAsteroidBump();
+      }
+
+      // Aether Jelly bio-electric shockwave audio feedback
+      if (nextState.bioPulseCounter !== lastBioPulseRef.current) {
+        lastBioPulseRef.current = nextState.bioPulseCounter;
+        spaceAudio.playBioShockwave();
+      }
+
+      // Magnetar / Ion Storm electromagnetic pulse wave audio feedback
+      if (nextState.emPulseCounter !== lastEmPulseRef.current) {
+        lastEmPulseRef.current = nextState.emPulseCounter;
+        spaceAudio.playEmPulse();
+      }
+
+      // First-time rare cosmic phenomenon sighting (proximity scan)
+      const phenEvt = nextState.lastPhenomenonSightingEvent;
+      if (
+        phenEvt &&
+        phenEvt.id !== lastHandledPhenomenonSightingIdRef.current
+      ) {
+        lastHandledPhenomenonSightingIdRef.current = phenEvt.id;
+        spaceAudio.playPhenomenonSighting();
+        saveUniverseToStorage(nextState);
+        showToast(
+          {
+            title: `PHENOMENON SIGHTED · ${formatPhenomenonKindName(phenEvt.kind).toUpperCase()}`,
+            subtitle: `Logged in ${phenEvt.sectorName} (${phenEvt.gridX}, ${phenEvt.gridY})`,
+            tone: 'info',
+          },
+          3100,
+        );
+      }
+
+      // First-time rare spaceborne life sighting (< 1,000 u)
+      const bioEvt = nextState.lastBioSightingEvent;
+      if (bioEvt && bioEvt.id !== lastHandledBioSightingIdRef.current) {
+        lastHandledBioSightingIdRef.current = bioEvt.id;
+        spaceAudio.playBioSighting();
+        saveUniverseToStorage(nextState);
+        showToast(
+          {
+            title: `LIFEFORM SIGHTED · ${formatBioSpeciesName(bioEvt.species).toUpperCase()}`,
+            subtitle: `Logged in ${bioEvt.sectorName} (${bioEvt.gridX}, ${bioEvt.gridY})`,
+            tone: 'info',
+          },
+          2900,
+        );
       }
 
       // Handle sector warp / outer rim boundary events
@@ -517,7 +766,7 @@ export default function App() {
         window.clearTimeout(toastTimerRef.current);
       }
     };
-  }, [showWarpToast]);
+  }, [showToast, showWarpToast]);
 
   return (
     <div
@@ -536,7 +785,7 @@ export default function App() {
         <div className="fixed inset-0 z-30 flex flex-col justify-between p-6 sm:p-10 bg-gradient-to-t from-[#050811]/92 via-[#050811]/35 to-[#050811]/72">
           <div className="flex items-center justify-between gap-4">
             <div className="font-mono text-xs text-slate-400 tracking-wider tabular-nums">
-              SEED {cockpit.seed} · 32×32 GALAXY
+              SEED {cockpit.seed} · INFINITE GALAXY
             </div>
             <button
               type="button"
@@ -592,9 +841,9 @@ export default function App() {
               Helios Drift
             </h1>
             <p className="mt-3 text-sm sm:text-base text-slate-300/90 max-w-md leading-relaxed">
-              Navigate a deterministic 32×32 galactic expanse. Chart spiral arms,
-              nebula clouds, orbital worlds, and rare exotic remnants across
-              seamless sector borders.
+              Navigate an unbounded procedural galactic expanse. Chart spiral
+              arms, nebula clouds, orbital worlds, and rare exotic remnants
+              across seamless sector borders.
             </p>
 
             <div className="mt-7 flex flex-wrap items-center gap-3">
@@ -607,7 +856,7 @@ export default function App() {
               </button>
               <button
                 type="button"
-                onClick={handleGenerateNewSeed}
+                onClick={handleOpenNewGalaxyModal}
                 className="h-12 px-5 rounded-lg border border-slate-700/90 bg-[#08101E]/90 hover:bg-[#111D35] text-slate-200 font-display text-sm font-medium transition-colors cursor-pointer whitespace-nowrap"
               >
                 New Seed
@@ -626,15 +875,22 @@ export default function App() {
       {screen === 'PLAYING' && (
         <>
           {/* Compact Translucent Top-Left Corner Minimap Radar */}
-          {showMinimap && !mapOpen && !systemMapOpen && !drawerOpen && (
-            <MinimapRadar
-              getLiveState={getLiveState}
-              onOpenSystemMap={handleOpenSystemMapFromRadar}
-            />
-          )}
+          {radarSettings.enabled &&
+            !mapOpen &&
+            !systemMapOpen &&
+            !drawerOpen &&
+            !galaxyModalOpen && (
+              <MinimapRadar
+                getLiveState={getLiveState}
+                showBioSignatures={radarSettings.showBioSignatures}
+                showPhenomena={radarSettings.showPhenomena}
+                emInterferenceActive={cockpit.emInterferenceActive}
+                onOpenSystemMap={handleOpenSystemMapFromRadar}
+              />
+            )}
 
-          {/* Top-Right Subtle Flight Status Indicators (Orbit Sync & Thermal Corona) */}
-          {!mapOpen && !systemMapOpen && !drawerOpen && (
+          {/* Top-Right Subtle Flight Status Indicators (Orbit Sync, Thermal Corona, Solar Flare, EM) */}
+          {!mapOpen && !systemMapOpen && !drawerOpen && !galaxyModalOpen && (
             <div className="fixed top-3.5 right-3.5 sm:top-4 sm:right-5 z-25 pointer-events-none flex flex-col items-end gap-1.5">
               {cockpit.orbitSyncPlanetName && (
                 <div className="px-2.5 py-1 rounded-md border border-emerald-500/40 bg-[#06151C]/80 font-mono text-[10px] sm:text-[11px] text-emerald-300 tracking-wide flex items-center gap-1.5 whitespace-nowrap">
@@ -643,19 +899,31 @@ export default function App() {
                 </div>
               )}
 
-              {cockpit.thermalHeat > 0.32 && (
+              {cockpit.emInterferenceActive && !radarSettings.enabled && (
+                <div className="px-2.5 py-1 rounded-md border border-violet-400/65 bg-[#120924]/88 font-mono text-[10px] sm:text-[11px] text-violet-200 tracking-wide flex items-center gap-1.5 whitespace-nowrap animate-pulse">
+                  <Zap className="w-3.5 h-3.5 text-violet-300 shrink-0" />
+                  EM INTERFERENCE
+                </div>
+              )}
+
+              {cockpit.thermalHeat > 0.32 ? (
                 <div className="px-2.5 py-1 rounded-md border border-orange-500/60 bg-[#210D06]/85 font-mono text-[10px] sm:text-[11px] text-orange-300 tracking-wide flex items-center gap-1.5 whitespace-nowrap animate-pulse">
                   <Flame className="w-3.5 h-3.5 text-orange-400 shrink-0" />
                   CORONA HEAT {Math.round(cockpit.thermalHeat * 100)}%
                 </div>
-              )}
+              ) : cockpit.flareShimmerIntensity > 0.25 ? (
+                <div className="px-2.5 py-1 rounded-md border border-amber-500/60 bg-[#211206]/85 font-mono text-[10px] sm:text-[11px] text-amber-200 tracking-wide flex items-center gap-1.5 whitespace-nowrap animate-pulse">
+                  <Flame className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                  SOLAR FLARE SHIMMER
+                </div>
+              ) : null}
             </div>
           )}
 
-          {/* Transient Toast (Sector Warp / Outer Rim / Offline Subsystem) */}
+          {/* Transient Toast (Sector Warp / Offline Subsystem) */}
           <div
             aria-live="polite"
-            className={`fixed top-12 left-1/2 -translate-x-1/2 z-50 pointer-events-none transition-all duration-200 ${
+            className={`fixed top-[74px] left-1/2 -translate-x-1/2 z-50 pointer-events-none transition-all duration-200 ${
               toastVisible && toast
                 ? 'opacity-100 translate-y-0'
                 : 'opacity-0 -translate-y-2'
@@ -693,7 +961,7 @@ export default function App() {
 
           {/* Mobile-First Cockpit Touch Controls & Keyboard Bridge */}
           <TouchControls
-            enabled={!mapOpen && !drawerOpen && !systemMapOpen}
+            enabled={!mapOpen && !drawerOpen && !systemMapOpen && !galaxyModalOpen}
             joystickSide={joystickSide}
             cruiseActive={cockpit.cruiseActive}
             cruiseToggled={cockpit.cruiseToggled}
@@ -709,9 +977,10 @@ export default function App() {
           {/* Ship OS Tiled Bottom-Sheet App Drawer */}
           <AppDrawer
             isOpen={drawerOpen}
+            suppressEscape={galaxyModalOpen}
             state={overlaySnapshot}
             joystickSide={joystickSide}
-            showMinimap={showMinimap}
+            radarSettings={radarSettings}
             muted={muted}
             onClose={handleCloseDrawer}
             onOpenStarChart={handleOpenStarChartFromDrawer}
@@ -719,8 +988,11 @@ export default function App() {
             onSetWaypoint={handleSetWaypoint}
             onChangeJoystickSide={handleChangeJoystickSide}
             onToggleMinimap={handleToggleMinimap}
+            onToggleRadarFilter={handleToggleRadarFilter}
             onToggleMute={handleToggleMute}
-            onGenerateNewSeed={handleGenerateNewSeed}
+            onOpenNewGalaxyModal={handleOpenNewGalaxyModal}
+            onDebugSpawnBioNearShip={handleDebugSpawnBioNearShip}
+            onDebugSpawnPhenomenaNearShip={handleDebugSpawnPhenomenaNearShip}
             onOfflineSubsystemTap={handleOfflineSubsystemTap}
           />
 
@@ -729,6 +1001,8 @@ export default function App() {
             isOpen={systemMapOpen}
             getLiveState={getLiveState}
             activeWaypoint={activeWaypoint}
+            showBioSignatures={radarSettings.showBioSignatures}
+            showPhenomena={radarSettings.showPhenomena}
             onClose={() => {
               spaceAudio.playUiTick();
               setSystemMapOpen(false);
@@ -736,19 +1010,29 @@ export default function App() {
             onSetWaypoint={handleSetWaypoint}
           />
 
-          {/* 32x32 Pan & Zoom Galactic Star Chart Modal */}
+          {/* Unrestricted Pan & Zoom Infinite Galactic Star Chart Modal */}
           <SectorChartModal
             isOpen={mapOpen}
+            suppressEscape={galaxyModalOpen}
             state={overlaySnapshot}
             onClose={() => {
               spaceAudio.playUiTick();
               setMapOpen(false);
             }}
-            onGenerateNewSeed={handleGenerateNewSeed}
+            onGenerateNewSeed={handleOpenNewGalaxyModal}
             onApplyCustomSeed={applyNewUniverseSeed}
+            onToggleBookmark={handleToggleBookmark}
           />
         </>
       )}
+
+      {/* New Galaxy Generator Configuration Modal */}
+      <NewGalaxyModal
+        isOpen={galaxyModalOpen}
+        currentConfig={overlaySnapshot.galaxyConfig}
+        onCancel={handleCancelNewGalaxyModal}
+        onLaunchGalaxy={handleLaunchNewGalaxy}
+      />
     </div>
   );
 }

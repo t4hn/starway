@@ -1,45 +1,98 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { Crosshair, Minus, Plus, RefreshCw, X } from 'lucide-react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  Bookmark,
+  Crosshair,
+  Minus,
+  Plus,
+  RefreshCw,
+  Sparkles,
+  X,
+} from 'lucide-react';
 import { UniverseState } from '../types/universe';
 import { getDiscoveryState } from '../simulation/engine';
 import {
+  axialToHexPlane,
+  hexDistance,
+  hexPlaneToAxial,
+  SQRT3,
+} from '../simulation/hexMath';
+import {
+  formatBioSpeciesHabitat,
+  formatBioSpeciesName,
+  formatPhenomenonKindName,
+  formatPhenomenonSubtitle,
   formatRegionLabel,
   formatSectorKindLabel,
   formatStarClassification,
   formatTagLabel,
+  getBioSpeciesAccentColor,
+  getPhenomenonAccentColor,
   sectorKey,
 } from '../simulation/worldGen';
 
 export interface SectorChartModalProps {
   isOpen: boolean;
+  suppressEscape?: boolean;
   state: UniverseState;
   onClose: () => void;
   onGenerateNewSeed: () => void;
   onApplyCustomSeed: (seed: string) => void;
+  onToggleBookmark: (gridX: number, gridY: number) => void;
 }
 
-const BASE_CELL_SIZE = 34;
-const MIN_ZOOM = 0.45;
+const BASE_HEX_RADIUS = 22;
+const MIN_ZOOM = 0.3;
 const MAX_ZOOM = 2.6;
+const PAN_DURATION_MS = 320;
+
+type SidePanelTab = 'INSPECTOR' | 'BOOKMARKS';
 
 interface CameraState {
-  /** World-grid coordinate at the center of the chart canvas (in cell units 0..32). */
+  /** Unbounded unit-radius hex-plane coordinate at the center of the chart canvas. */
   cx: number;
   cy: number;
   zoom: number;
 }
 
+interface NotableDiscovery {
+  key: string;
+  gridX: number;
+  gridY: number;
+  title: string;
+  category: string;
+  accentColor: string;
+  priority: number;
+}
+
+interface PanAnimation {
+  rafId: number;
+  startTime: number;
+  fromCx: number;
+  fromCy: number;
+  fromZoom: number;
+  toCx: number;
+  toCy: number;
+  toZoom: number;
+}
+
+function positiveMod(n: number, m: number): number {
+  return ((n % m) + m) % m;
+}
+
 export const SectorChartModal: React.FC<SectorChartModalProps> = ({
   isOpen,
+  suppressEscape = false,
   state,
   onClose,
   onGenerateNewSeed,
   onApplyCustomSeed,
+  onToggleBookmark,
 }) => {
   const [selectedCoords, setSelectedCoords] = useState<{
     x: number;
     y: number;
   }>({ x: state.currentGridX, y: state.currentGridY });
+  const [sideTab, setSideTab] = useState<SidePanelTab>('INSPECTOR');
   const [seedDraft, setSeedDraft] = useState<string>(state.globalSeed);
   const [zoomPercent, setZoomPercent] = useState<number>(115);
 
@@ -50,11 +103,14 @@ export const SectorChartModal: React.FC<SectorChartModalProps> = ({
     height: 360,
   });
 
+  const initialPlane = axialToHexPlane(state.currentGridX, state.currentGridY);
   const cameraRef = useRef<CameraState>({
-    cx: state.currentGridX + 0.5,
-    cy: state.currentGridY + 0.5,
+    cx: initialPlane.x,
+    cy: initialPlane.y,
     zoom: 1.15,
   });
+
+  const panAnimRef = useRef<PanAnimation | null>(null);
 
   // Active pointers for smooth touch drag-to-pan and two-finger pinch-to-zoom
   const pointersRef = useRef<Map<number, { x: number; y: number }>>(new Map());
@@ -76,15 +132,17 @@ export const SectorChartModal: React.FC<SectorChartModalProps> = ({
     movedDistance: 0,
   });
 
-  const clampCamera = useCallback(
-    (cam: CameraState): CameraState => {
-      const zoom = Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, cam.zoom));
-      const cx = Math.max(0, Math.min(state.gridSize, cam.cx));
-      const cy = Math.max(0, Math.min(state.gridSize, cam.cy));
-      return { cx, cy, zoom };
-    },
-    [state.gridSize],
-  );
+  const cancelPanAnimation = useCallback(() => {
+    if (panAnimRef.current !== null) {
+      window.cancelAnimationFrame(panAnimRef.current.rafId);
+      panAnimRef.current = null;
+    }
+  }, []);
+
+  const clampCamera = useCallback((cam: CameraState): CameraState => {
+    const zoom = Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, cam.zoom));
+    return { cx: cam.cx, cy: cam.cy, zoom };
+  }, []);
 
   const drawChart = useCallback(() => {
     const canvas = canvasRef.current;
@@ -94,48 +152,77 @@ export const SectorChartModal: React.FC<SectorChartModalProps> = ({
 
     const { width, height } = sizeRef.current;
     const { cx, cy, zoom } = cameraRef.current;
-    const cellPx = BASE_CELL_SIZE * zoom;
-    const gridSize = state.gridSize;
+    const hexR = BASE_HEX_RADIUS * zoom;
+    const cellRef = hexR * 1.65;
 
-    // Clear dark chart background
+    // Clear deep chart canvas
     ctx.fillStyle = '#04070F';
     ctx.fillRect(0, 0, width, height);
 
-    const originX = width * 0.5 - cx * cellPx;
-    const originY = height * 0.5 - cy * cellPx;
+    const halfW = width * 0.5;
+    const halfH = height * 0.5;
 
-    // Visible cell range for fast mobile culling
-    const startCol = Math.max(0, Math.floor(-originX / cellPx));
-    const endCol = Math.min(gridSize - 1, Math.ceil((width - originX) / cellPx));
-    const startRow = Math.max(0, Math.floor(-originY / cellPx));
-    const endRow = Math.min(gridSize - 1, Math.ceil((height - originY) / cellPx));
+    // Visible bounds in unit-radius hex plane space
+    const minPx = cx - halfW / hexR - 2;
+    const maxPx = cx + halfW / hexR + 2;
+    const minPy = cy - halfH / hexR - 2;
+    const maxPy = cy + halfH / hexR + 2;
 
-    // Outer galactic boundary frame
-    ctx.strokeStyle = 'rgba(245, 158, 11, 0.35)';
-    ctx.lineWidth = 1.5;
-    ctx.strokeRect(
-      originX,
-      originY,
-      gridSize * cellPx,
-      gridSize * cellPx,
-    );
+    const startQ = Math.floor(minPx / 1.5) - 1;
+    const endQ = Math.ceil(maxPx / 1.5) + 1;
 
-    const gap = Math.max(1, Math.min(2.5, cellPx * 0.06));
+    const gap = Math.max(0.7, Math.min(1.8, hexR * 0.055));
+    const drawR = Math.max(2, hexR - gap);
+    const halfDrawR = drawR * 0.5;
+    const apothem = drawR * SQRT3 * 0.5;
 
-    for (let y = startRow; y <= endRow; y++) {
-      for (let x = startCol; x <= endCol; x++) {
-        const px = originX + x * cellPx;
-        const py = originY + y * cellPx;
-        const innerX = px + gap * 0.5;
-        const innerY = py + gap * 0.5;
-        const innerS = Math.max(2, cellPx - gap);
+    const traceFlatTopHex = (mx: number, my: number, r: number) => {
+      const hr = r * 0.5;
+      const ap = r * SQRT3 * 0.5;
+      ctx.beginPath();
+      ctx.moveTo(mx + r, my);
+      ctx.lineTo(mx + hr, my + ap);
+      ctx.lineTo(mx - hr, my + ap);
+      ctx.lineTo(mx - r, my);
+      ctx.lineTo(mx - hr, my - ap);
+      ctx.lineTo(mx + hr, my - ap);
+      ctx.closePath();
+    };
 
-        const disc = getDiscoveryState(state.discovery, x, y);
-        const sector = state.sectors[sectorKey(x, y)];
-        const isCurrent = x === state.currentGridX && y === state.currentGridY;
-        const isSelected = x === selectedCoords.x && y === selectedCoords.y;
+    let selectedCenter: { x: number; y: number } | null = null;
+    let currentCenter: { x: number; y: number } | null = null;
 
-        // Cell fill based on strict fog of war
+    for (let q = startQ; q <= endQ; q++) {
+      const startR = Math.floor(minPy / SQRT3 - 0.5 * q) - 1;
+      const endR = Math.ceil(maxPy / SQRT3 - 0.5 * q) + 1;
+
+      for (let r = startR; r <= endR; r++) {
+        const planeX = 1.5 * q;
+        const planeY = SQRT3 * (r + 0.5 * q);
+        const midX = halfW + (planeX - cx) * hexR;
+        const midY = halfH + (planeY - cy) * hexR;
+
+        if (
+          midX < -hexR * 1.2 ||
+          midX > width + hexR * 1.2 ||
+          midY < -hexR * 1.2 ||
+          midY > height + hexR * 1.2
+        ) {
+          continue;
+        }
+
+        const key = sectorKey(q, r);
+        const disc = getDiscoveryState(state.discovery, q, r);
+        const sector = state.sectors[key];
+        const isCurrent = q === state.currentGridX && r === state.currentGridY;
+        const isSelected = q === selectedCoords.x && r === selectedCoords.y;
+        const isBookmarked = Boolean(state.bookmarks[key]);
+
+        if (isSelected) selectedCenter = { x: midX, y: midY };
+        if (isCurrent) currentCenter = { x: midX, y: midY };
+
+        // Hex fill based on strict fog of war
+        traceFlatTopHex(midX, midY, drawR);
         if (disc === 'VISITED') {
           ctx.fillStyle = '#101D36';
         } else if (disc === 'SCANNED') {
@@ -143,9 +230,9 @@ export const SectorChartModal: React.FC<SectorChartModalProps> = ({
         } else {
           ctx.fillStyle = '#050811';
         }
-        ctx.fillRect(innerX, innerY, innerS, innerS);
+        ctx.fill();
 
-        // Subtle colored nebula tinting on scanned/visited nebula sectors only
+        // Subtle colored nebula tinting on scanned/visited nebula hexes only
         if (
           (disc === 'VISITED' || disc === 'SCANNED') &&
           sector &&
@@ -153,35 +240,31 @@ export const SectorChartModal: React.FC<SectorChartModalProps> = ({
         ) {
           const tintAlpha =
             disc === 'VISITED'
-              ? 0.16 + sector.nebula.intensity * 0.16
+              ? 0.17 + sector.nebula.intensity * 0.16
               : 0.1 + sector.nebula.intensity * 0.1;
           ctx.fillStyle = `rgba(${sector.nebula.rgb}, ${tintAlpha.toFixed(3)})`;
-          ctx.fillRect(innerX, innerY, innerS, innerS);
+          ctx.fill();
         }
 
-        // Cell hairline border
-        ctx.strokeStyle = isSelected
-          ? '#38BDF8'
+        // Hex hairline border
+        ctx.strokeStyle = isBookmarked
+          ? 'rgba(245, 158, 11, 0.72)'
           : disc === 'VISITED'
-            ? 'rgba(71, 85, 105, 0.65)'
+            ? 'rgba(71, 85, 105, 0.68)'
             : disc === 'SCANNED'
-              ? 'rgba(51, 65, 85, 0.5)'
-              : 'rgba(15, 23, 42, 0.72)';
-        ctx.lineWidth = isSelected ? 2 : 1;
-        ctx.strokeRect(innerX, innerY, innerS, innerS);
-
-        const midX = px + cellPx * 0.5;
-        const midY = py + cellPx * 0.5;
+              ? 'rgba(51, 65, 85, 0.52)'
+              : 'rgba(15, 23, 42, 0.78)';
+        ctx.lineWidth = isBookmarked ? 1.35 : 1;
+        ctx.stroke();
 
         // Draw sector contents strictly according to fog of war
         if (disc === 'SCANNED' && sector && sector.stars.length > 0) {
-          // Faint sensor ping icon if stellar/exotic signature is present
-          const pingR = Math.max(3, cellPx * 0.22);
+          const pingR = Math.max(3, cellRef * 0.21);
           ctx.save();
           ctx.strokeStyle =
             sector.kind === 'EXOTIC_SYSTEM'
-              ? 'rgba(245, 158, 11, 0.55)'
-              : 'rgba(56, 189, 248, 0.5)';
+              ? 'rgba(245, 158, 11, 0.58)'
+              : 'rgba(56, 189, 248, 0.52)';
           ctx.lineWidth = 1.1;
           ctx.setLineDash([2.5, 2.5]);
           ctx.beginPath();
@@ -190,61 +273,62 @@ export const SectorChartModal: React.FC<SectorChartModalProps> = ({
           ctx.setLineDash([]);
           ctx.fillStyle =
             sector.kind === 'EXOTIC_SYSTEM'
-              ? 'rgba(245, 158, 11, 0.7)'
-              : 'rgba(56, 189, 248, 0.65)';
+              ? 'rgba(245, 158, 11, 0.74)'
+              : 'rgba(56, 189, 248, 0.68)';
           ctx.beginPath();
-          ctx.arc(midX, midY, Math.max(1.5, cellPx * 0.065), 0, Math.PI * 2);
+          ctx.arc(midX, midY, Math.max(1.5, cellRef * 0.062), 0, Math.PI * 2);
           ctx.fill();
           ctx.restore();
         } else if (disc === 'VISITED' && sector) {
-          const iconY = cellPx >= 32 ? midY - cellPx * 0.08 : midY;
+          const showSubLabel = hexR >= 20;
+          const iconY = showSubLabel ? midY - apothem * 0.16 : midY;
           const primary = sector.stars[0];
 
           if (sector.kind === 'SINGLE_STAR' && primary) {
-            const r = Math.max(2.6, cellPx * 0.14);
+            const sr = Math.max(2.6, cellRef * 0.13);
             ctx.fillStyle = primary.glowColor;
             ctx.beginPath();
-            ctx.arc(midX, iconY, r * 1.9, 0, Math.PI * 2);
+            ctx.arc(midX, iconY, sr * 1.9, 0, Math.PI * 2);
             ctx.fill();
             ctx.fillStyle = primary.color;
             ctx.beginPath();
-            ctx.arc(midX, iconY, r, 0, Math.PI * 2);
+            ctx.arc(midX, iconY, sr, 0, Math.PI * 2);
             ctx.fill();
           } else if (sector.kind === 'BINARY_STAR') {
-            const r = Math.max(2.1, cellPx * 0.11);
+            const sr = Math.max(2.1, cellRef * 0.105);
             ctx.fillStyle = sector.stars[0]?.color ?? '#FCD34D';
             ctx.beginPath();
-            ctx.arc(midX - r * 1.1, iconY - r * 0.25, r, 0, Math.PI * 2);
+            ctx.arc(midX - sr * 1.1, iconY - sr * 0.25, sr, 0, Math.PI * 2);
             ctx.fill();
             ctx.fillStyle = sector.stars[1]?.color ?? '#93C5FD';
             ctx.beginPath();
-            ctx.arc(midX + r * 1.1, iconY + r * 0.35, r * 0.82, 0, Math.PI * 2);
+            ctx.arc(midX + sr * 1.1, iconY + sr * 0.35, sr * 0.82, 0, Math.PI * 2);
             ctx.fill();
           } else if (sector.kind === 'TRINARY_STAR') {
-            const r = Math.max(1.9, cellPx * 0.095);
+            const sr = Math.max(1.9, cellRef * 0.09);
             ctx.fillStyle = sector.stars[0]?.color ?? '#FCD34D';
             ctx.beginPath();
-            ctx.arc(midX, iconY - r * 1.2, r, 0, Math.PI * 2);
+            ctx.arc(midX, iconY - sr * 1.2, sr, 0, Math.PI * 2);
             ctx.fill();
             ctx.fillStyle = sector.stars[1]?.color ?? '#93C5FD';
             ctx.beginPath();
-            ctx.arc(midX - r * 1.15, iconY + r * 0.9, r * 0.85, 0, Math.PI * 2);
+            ctx.arc(midX - sr * 1.15, iconY + sr * 0.9, sr * 0.85, 0, Math.PI * 2);
             ctx.fill();
             ctx.fillStyle = sector.stars[2]?.color ?? '#FB923C';
             ctx.beginPath();
-            ctx.arc(midX + r * 1.15, iconY + r * 0.9, r * 0.85, 0, Math.PI * 2);
+            ctx.arc(midX + sr * 1.15, iconY + sr * 0.9, sr * 0.85, 0, Math.PI * 2);
             ctx.fill();
           } else if (sector.kind === 'EXOTIC_SYSTEM' && primary) {
-            const r = Math.max(2.8, cellPx * 0.14);
+            const sr = Math.max(2.8, cellRef * 0.13);
             if (primary.objectKind === 'BLACK_HOLE') {
               ctx.strokeStyle = '#F59E0B';
               ctx.lineWidth = 1.6;
               ctx.beginPath();
-              ctx.ellipse(midX, iconY, r * 1.9, r * 0.72, -0.35, 0, Math.PI * 2);
+              ctx.ellipse(midX, iconY, sr * 1.85, sr * 0.72, -0.35, 0, Math.PI * 2);
               ctx.stroke();
               ctx.fillStyle = '#02040A';
               ctx.beginPath();
-              ctx.arc(midX, iconY, r * 0.95, 0, Math.PI * 2);
+              ctx.arc(midX, iconY, sr * 0.95, 0, Math.PI * 2);
               ctx.fill();
               ctx.strokeStyle = '#FEF3C7';
               ctx.lineWidth = 1;
@@ -253,46 +337,44 @@ export const SectorChartModal: React.FC<SectorChartModalProps> = ({
               ctx.strokeStyle = 'rgba(103, 232, 249, 0.85)';
               ctx.lineWidth = 1.2;
               ctx.beginPath();
-              ctx.moveTo(midX - r * 2.1, iconY - r * 1.2);
-              ctx.lineTo(midX + r * 2.1, iconY + r * 1.2);
+              ctx.moveTo(midX - sr * 2.0, iconY - sr * 1.15);
+              ctx.lineTo(midX + sr * 2.0, iconY + sr * 1.15);
               ctx.stroke();
               ctx.fillStyle = '#ECFEFF';
               ctx.beginPath();
-              ctx.arc(midX, iconY, r * 0.75, 0, Math.PI * 2);
+              ctx.arc(midX, iconY, sr * 0.75, 0, Math.PI * 2);
               ctx.fill();
             } else {
               // White Dwarf
               ctx.strokeStyle = 'rgba(186, 230, 253, 0.75)';
               ctx.lineWidth = 1.1;
               ctx.beginPath();
-              ctx.moveTo(midX - r * 1.6, iconY);
-              ctx.lineTo(midX + r * 1.6, iconY);
-              ctx.moveTo(midX, iconY - r * 1.6);
-              ctx.lineTo(midX, iconY + r * 1.6);
+              ctx.moveTo(midX - sr * 1.55, iconY);
+              ctx.lineTo(midX + sr * 1.55, iconY);
+              ctx.moveTo(midX, iconY - sr * 1.55);
+              ctx.lineTo(midX, iconY + sr * 1.55);
               ctx.stroke();
               ctx.fillStyle = '#FFFFFF';
               ctx.beginPath();
-              ctx.arc(midX, iconY, r * 0.7, 0, Math.PI * 2);
+              ctx.arc(midX, iconY, sr * 0.7, 0, Math.PI * 2);
               ctx.fill();
             }
           } else if (sector.pois.length > 0) {
-            // Natural Deep-Space POI marker (subtle open diamond)
-            const r = Math.max(2.5, cellPx * 0.13);
+            const sr = Math.max(2.5, cellRef * 0.12);
             ctx.strokeStyle = sector.pois[0].color;
             ctx.lineWidth = 1.2;
             ctx.beginPath();
-            ctx.moveTo(midX, iconY - r);
-            ctx.lineTo(midX + r, iconY);
-            ctx.lineTo(midX, iconY + r);
-            ctx.lineTo(midX - r, iconY);
+            ctx.moveTo(midX, iconY - sr);
+            ctx.lineTo(midX + sr, iconY);
+            ctx.lineTo(midX, iconY + sr);
+            ctx.lineTo(midX - sr, iconY);
             ctx.closePath();
             ctx.stroke();
           }
 
-          // Compact planet/POI count when cells are large enough
-          if (cellPx >= 32) {
+          if (showSubLabel) {
             ctx.fillStyle = 'rgba(148, 163, 184, 0.85)';
-            ctx.font = `500 ${Math.min(10, Math.max(8, cellPx * 0.23))}px "IBM Plex Mono", monospace`;
+            ctx.font = `500 ${Math.min(10, Math.max(8, hexR * 0.36))}px "IBM Plex Mono", monospace`;
             ctx.textAlign = 'center';
             ctx.textBaseline = 'bottom';
             const label =
@@ -302,67 +384,218 @@ export const SectorChartModal: React.FC<SectorChartModalProps> = ({
                   : ''
                 : `${sector.planets.length}p`;
             if (label) {
-              ctx.fillText(label, midX, innerY + innerS - 2.5);
+              ctx.fillText(label, midX, midY + apothem - 2.5);
             }
           }
         }
 
-        // Player ship current sector beacon
+        // Amber bookmark wedge tucked cleanly into the NW vertex of pinned hexes
+        if (isBookmarked) {
+          const frac = 0.38;
+          const v4x = midX - halfDrawR;
+          const v4y = midY - apothem;
+          const alongTopX = v4x + drawR * frac;
+          const alongTopY = v4y;
+          const alongNwX = v4x - halfDrawR * frac;
+          const alongNwY = v4y + apothem * frac;
+          ctx.fillStyle = '#F59E0B';
+          ctx.beginPath();
+          ctx.moveTo(v4x, v4y);
+          ctx.lineTo(alongTopX, alongTopY);
+          ctx.lineTo(alongNwX, alongNwY);
+          ctx.closePath();
+          ctx.fill();
+        }
+
+        // Subtle organic micro-dot inside SE corner for visited sectors with sighted spaceborne life
+        if (
+          disc === 'VISITED' &&
+          sector &&
+          sector.sightedSpecies.length > 0
+        ) {
+          const bioR = Math.max(2.2, Math.min(3.5, hexR * 0.13));
+          ctx.fillStyle = getBioSpeciesAccentColor(sector.sightedSpecies[0]);
+          ctx.beginPath();
+          ctx.arc(
+            midX + halfDrawR * 0.72,
+            midY + apothem * 0.52,
+            bioR,
+            0,
+            Math.PI * 2,
+          );
+          ctx.fill();
+        }
+
+        // Subtle anomaly micro-diamond inside SW corner for visited sectors with sighted cosmic phenomena
+        if (
+          disc === 'VISITED' &&
+          sector &&
+          sector.sightedPhenomena.length > 0
+        ) {
+          const pR = Math.max(2.3, Math.min(3.8, hexR * 0.14));
+          const px = midX - halfDrawR * 0.72;
+          const py = midY + apothem * 0.52;
+          ctx.fillStyle = getPhenomenonAccentColor(sector.sightedPhenomena[0]);
+          ctx.beginPath();
+          ctx.moveTo(px, py - pR);
+          ctx.lineTo(px + pR, py);
+          ctx.lineTo(px, py + pR);
+          ctx.lineTo(px - pR, py);
+          ctx.closePath();
+          ctx.fill();
+        }
+
+        // Player ship current sector beacon tucked near NE vertex
         if (isCurrent) {
-          const badge = Math.max(4, Math.min(7, cellPx * 0.18));
+          const badgeR = Math.max(2.6, Math.min(4.4, hexR * 0.16));
+          const bx = midX + halfDrawR * 0.72;
+          const by = midY - apothem * 0.56;
           ctx.fillStyle = '#38BDF8';
-          ctx.fillRect(innerX + innerS - badge - 2, innerY + 2, badge, badge);
+          ctx.beginPath();
+          ctx.moveTo(bx, by - badgeR);
+          ctx.lineTo(bx + badgeR, by);
+          ctx.lineTo(bx, by + badgeR);
+          ctx.lineTo(bx - badgeR, by);
+          ctx.closePath();
+          ctx.fill();
         }
       }
     }
 
-    // Coordinate ruler labels along top and left canvas edges
-    const step = cellPx < 22 ? 4 : cellPx < 36 ? 2 : 1;
-    ctx.font = '500 9.5px "IBM Plex Mono", monospace';
-    ctx.fillStyle = 'rgba(148, 163, 184, 0.65)';
-
-    // Top X ticks
-    ctx.textAlign = 'center';
-    ctx.textBaseline = 'top';
-    for (let x = startCol; x <= endCol; x++) {
-      if (x % step !== 0 && x !== state.currentGridX) continue;
-      const sx = originX + (x + 0.5) * cellPx;
-      if (sx < 22 || sx > width - 10) continue;
-      ctx.fillStyle =
-        x === state.currentGridX
-          ? 'rgba(56, 189, 248, 0.95)'
-          : 'rgba(148, 163, 184, 0.6)';
-      ctx.fillText(String(x), sx, 5);
+    // Crisp current-ship inner accent & selected-hex outline rendered on top of interlocking borders
+    if (currentCenter) {
+      ctx.save();
+      traceFlatTopHex(currentCenter.x, currentCenter.y, Math.max(2, drawR - 2));
+      ctx.strokeStyle = 'rgba(56, 189, 248, 0.45)';
+      ctx.lineWidth = 1.2;
+      ctx.stroke();
+      ctx.restore();
     }
 
-    // Left Y ticks
+    if (selectedCenter) {
+      ctx.save();
+      traceFlatTopHex(selectedCenter.x, selectedCenter.y, drawR);
+      ctx.strokeStyle = '#38BDF8';
+      ctx.lineWidth = 2.1;
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    // Coordinate ruler labels along top (q columns) and left (r rows at ship's column)
+    const step = hexR < 11 ? 8 : hexR < 16 ? 4 : hexR < 24 ? 2 : 1;
+    ctx.font = '500 9.5px "IBM Plex Mono", monospace';
+
+    // Top q column ticks
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'top';
+    for (let q = startQ; q <= endQ; q++) {
+      if (positiveMod(q, step) !== 0 && q !== state.currentGridX) continue;
+      const sx = halfW + (1.5 * q - cx) * hexR;
+      if (sx < 26 || sx > width - 12) continue;
+      ctx.fillStyle =
+        q === state.currentGridX
+          ? 'rgba(56, 189, 248, 0.95)'
+          : 'rgba(148, 163, 184, 0.58)';
+      ctx.fillText(String(q), sx, 5);
+    }
+
+    // Left r row ticks (aligned to the axial column currently near the viewport center)
+    const refQ = Math.round((cx * 2) / 3);
+    const startLeftR = Math.floor(minPy / SQRT3 - 0.5 * refQ) - 1;
+    const endLeftR = Math.ceil(maxPy / SQRT3 - 0.5 * refQ) + 1;
     ctx.textAlign = 'left';
     ctx.textBaseline = 'middle';
-    for (let y = startRow; y <= endRow; y++) {
-      if (y % step !== 0 && y !== state.currentGridY) continue;
-      const sy = originY + (y + 0.5) * cellPx;
-      if (sy < 20 || sy > height - 10) continue;
+    for (let r = startLeftR; r <= endLeftR; r++) {
+      if (positiveMod(r, step) !== 0 && r !== state.currentGridY) continue;
+      const sy = halfH + (SQRT3 * (r + 0.5 * refQ) - cy) * hexR;
+      if (sy < 20 || sy > height - 12) continue;
       ctx.fillStyle =
-        y === state.currentGridY
+        r === state.currentGridY
           ? 'rgba(56, 189, 248, 0.95)'
-          : 'rgba(148, 163, 184, 0.6)';
-      ctx.fillText(String(y), 5, sy);
+          : 'rgba(148, 163, 184, 0.58)';
+      ctx.fillText(String(r), 5, sy);
     }
   }, [selectedCoords, state]);
 
+  const drawChartRef = useRef(drawChart);
+  drawChartRef.current = drawChart;
+
+  /** Smoothly pans & centers the Star Chart camera onto axial hex (gridX, gridY) without moving the ship. */
+  const panToSector = useCallback(
+    (gridX: number, gridY: number, minZoom?: number) => {
+      cancelPanAnimation();
+      setSelectedCoords({ x: gridX, y: gridY });
+
+      const from = cameraRef.current;
+      const targetPlane = axialToHexPlane(gridX, gridY);
+      const toCx = targetPlane.x;
+      const toCy = targetPlane.y;
+      const toZoom = Math.max(
+        MIN_ZOOM,
+        Math.min(MAX_ZOOM, minZoom !== undefined ? Math.max(from.zoom, minZoom) : from.zoom),
+      );
+
+      // Snap immediately if already centered closely
+      if (
+        Math.hypot(toCx - from.cx, toCy - from.cy) < 0.04 &&
+        Math.abs(toZoom - from.zoom) < 0.01
+      ) {
+        cameraRef.current = { cx: toCx, cy: toCy, zoom: toZoom };
+        setZoomPercent(Math.round(toZoom * 100));
+        drawChartRef.current();
+        return;
+      }
+
+      const startTime = performance.now();
+      const stepFrame = (now: number) => {
+        const t = Math.min(1, (now - startTime) / PAN_DURATION_MS);
+        const ease = 1 - Math.pow(1 - t, 3);
+
+        cameraRef.current = {
+          cx: from.cx + (toCx - from.cx) * ease,
+          cy: from.cy + (toCy - from.cy) * ease,
+          zoom: from.zoom + (toZoom - from.zoom) * ease,
+        };
+        drawChartRef.current();
+
+        if (t < 1) {
+          panAnimRef.current = {
+            rafId: window.requestAnimationFrame(stepFrame),
+            startTime,
+            fromCx: from.cx,
+            fromCy: from.cy,
+            fromZoom: from.zoom,
+            toCx,
+            toCy,
+            toZoom,
+          };
+        } else {
+          panAnimRef.current = null;
+          setZoomPercent(Math.round(cameraRef.current.zoom * 100));
+        }
+      };
+
+      panAnimRef.current = {
+        rafId: window.requestAnimationFrame(stepFrame),
+        startTime,
+        fromCx: from.cx,
+        fromCy: from.cy,
+        fromZoom: from.zoom,
+        toCx,
+        toCy,
+        toZoom,
+      };
+    },
+    [cancelPanAnimation],
+  );
+
   const centerOnShip = useCallback(() => {
-    cameraRef.current = clampCamera({
-      cx: state.currentGridX + 0.5,
-      cy: state.currentGridY + 0.5,
-      zoom: Math.max(cameraRef.current.zoom, 1.05),
-    });
-    setZoomPercent(Math.round(cameraRef.current.zoom * 100));
-    setSelectedCoords({ x: state.currentGridX, y: state.currentGridY });
-    drawChart();
-  }, [clampCamera, drawChart, state.currentGridX, state.currentGridY]);
+    panToSector(state.currentGridX, state.currentGridY, 1.05);
+  }, [panToSector, state.currentGridX, state.currentGridY]);
 
   const adjustZoom = useCallback(
     (factor: number) => {
+      cancelPanAnimation();
       cameraRef.current = clampCamera({
         ...cameraRef.current,
         zoom: cameraRef.current.zoom * factor,
@@ -370,24 +603,33 @@ export const SectorChartModal: React.FC<SectorChartModalProps> = ({
       setZoomPercent(Math.round(cameraRef.current.zoom * 100));
       drawChart();
     },
-    [clampCamera, drawChart],
+    [cancelPanAnimation, clampCamera, drawChart],
   );
 
   // Reset view centered on ship whenever modal opens or seed changes
   useEffect(() => {
-    if (!isOpen) return;
+    if (!isOpen) {
+      cancelPanAnimation();
+      return;
+    }
     setSelectedCoords({ x: state.currentGridX, y: state.currentGridY });
     setSeedDraft(state.globalSeed);
+    setSideTab('INSPECTOR');
+    const shipPlane = axialToHexPlane(state.currentGridX, state.currentGridY);
     cameraRef.current = {
-      cx: state.currentGridX + 0.5,
-      cy: state.currentGridY + 0.5,
+      cx: shipPlane.x,
+      cy: shipPlane.y,
       zoom: 1.15,
     };
     setZoomPercent(115);
-  }, [isOpen, state.currentGridX, state.currentGridY, state.globalSeed]);
-
-  const drawChartRef = useRef(drawChart);
-  drawChartRef.current = drawChart;
+    return () => cancelPanAnimation();
+  }, [
+    isOpen,
+    state.currentGridX,
+    state.currentGridY,
+    state.globalSeed,
+    cancelPanAnimation,
+  ]);
 
   // Canvas resize observer & redraw (deferred to rAF to prevent ResizeObserver loop errors)
   useEffect(() => {
@@ -448,6 +690,7 @@ export const SectorChartModal: React.FC<SectorChartModalProps> = ({
   useEffect(() => {
     if (!isOpen) return;
     const handleKeyDown = (e: KeyboardEvent) => {
+      if (suppressEscape) return;
       if (e.key === 'Escape') {
         e.preventDefault();
         onClose();
@@ -455,13 +698,142 @@ export const SectorChartModal: React.FC<SectorChartModalProps> = ({
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [isOpen, onClose]);
+  }, [isOpen, suppressEscape, onClose]);
+
+  // Automatically derive notable discoveries (sighted spaceborne life, exotic remnants, trinary stars, rogue worlds)
+  const notableDiscoveries = useMemo<NotableDiscovery[]>(() => {
+    const items: NotableDiscovery[] = [];
+    for (const [key, disc] of Object.entries(state.discovery)) {
+      const sector = state.sectors[key];
+      if (!sector) continue;
+
+      if (disc === 'VISITED') {
+        if (sector.sightedPhenomena.length > 0) {
+          for (const phenKind of sector.sightedPhenomena) {
+            items.push({
+              key: `${key}::phen::${phenKind}`,
+              gridX: sector.gridX,
+              gridY: sector.gridY,
+              title: formatPhenomenonKindName(phenKind),
+              category: `${sector.name} · Cosmic Phenomenon`,
+              accentColor: getPhenomenonAccentColor(phenKind),
+              priority: 0,
+            });
+          }
+        }
+
+        if (sector.sightedSpecies.length > 0) {
+          for (const species of sector.sightedSpecies) {
+            items.push({
+              key: `${key}::bio::${species}`,
+              gridX: sector.gridX,
+              gridY: sector.gridY,
+              title: formatBioSpeciesName(species),
+              category: `${sector.name} · Spaceborne Life`,
+              accentColor: getBioSpeciesAccentColor(species),
+              priority: 0,
+            });
+          }
+        }
+
+        const primary = sector.stars[0];
+        if (sector.kind === 'EXOTIC_SYSTEM' && primary) {
+          if (primary.objectKind === 'BLACK_HOLE') {
+            items.push({
+              key,
+              gridX: sector.gridX,
+              gridY: sector.gridY,
+              title: sector.name,
+              category: 'Black Hole',
+              accentColor: '#F59E0B',
+              priority: 1,
+            });
+          } else if (primary.objectKind === 'NEUTRON_STAR') {
+            items.push({
+              key,
+              gridX: sector.gridX,
+              gridY: sector.gridY,
+              title: sector.name,
+              category: 'Neutron Star',
+              accentColor: '#22D3EE',
+              priority: 2,
+            });
+          } else if (primary.objectKind === 'WHITE_DWARF') {
+            items.push({
+              key,
+              gridX: sector.gridX,
+              gridY: sector.gridY,
+              title: sector.name,
+              category: 'White Dwarf',
+              accentColor: '#BAE6FD',
+              priority: 3,
+            });
+          }
+        } else if (sector.kind === 'TRINARY_STAR') {
+          items.push({
+            key,
+            gridX: sector.gridX,
+            gridY: sector.gridY,
+            title: sector.name,
+            category: 'Trinary System',
+            accentColor: '#FCD34D',
+            priority: 5,
+          });
+        } else if (sector.pois.some((poi) => poi.kind === 'ROGUE_PLANET')) {
+          items.push({
+            key,
+            gridX: sector.gridX,
+            gridY: sector.gridY,
+            title: sector.name,
+            category: 'Rogue World',
+            accentColor: '#A78BFA',
+            priority: 6,
+          });
+        }
+      } else if (disc === 'SCANNED' && sector.kind === 'EXOTIC_SYSTEM') {
+        items.push({
+          key,
+          gridX: sector.gridX,
+          gridY: sector.gridY,
+          title: 'Exotic Signature',
+          category: 'Scanned Signal',
+          accentColor: '#FBBF24',
+          priority: 4,
+        });
+      }
+    }
+
+    items.sort((a, b) => {
+      if (a.priority !== b.priority) return a.priority - b.priority;
+      const distA = hexDistance(
+        a.gridX,
+        a.gridY,
+        state.currentGridX,
+        state.currentGridY,
+      );
+      const distB = hexDistance(
+        b.gridX,
+        b.gridY,
+        state.currentGridX,
+        state.currentGridY,
+      );
+      return distA - distB;
+    });
+    return items;
+  }, [state.discovery, state.sectors, state.currentGridX, state.currentGridY]);
+
+  const pinnedBookmarks = useMemo(() => {
+    return Object.values(state.bookmarks).sort(
+      (a, b) => b.createdAt - a.createdAt,
+    );
+  }, [state.bookmarks]);
 
   if (!isOpen) return null;
 
   // Pointer handlers for touch drag-to-pan, pinch-to-zoom, and tap-to-select
   const handlePointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
     if (e.pointerType === 'mouse' && e.button !== 0) return;
+    cancelPanAnimation();
     e.currentTarget.setPointerCapture(e.pointerId);
     const rect = e.currentTarget.getBoundingClientRect();
     const lx = e.clientX - rect.left;
@@ -487,7 +859,7 @@ export const SectorChartModal: React.FC<SectorChartModalProps> = ({
       gestureRef.current.lastMidX = midX;
       gestureRef.current.lastMidY = midY;
       gestureRef.current.lastPinchDist = dist;
-      gestureRef.current.movedDistance = 999; // Disable tap selection during pinch
+      gestureRef.current.movedDistance = 999;
     }
   };
 
@@ -508,11 +880,11 @@ export const SectorChartModal: React.FC<SectorChartModalProps> = ({
       gestureRef.current.lastMidY = ly;
       gestureRef.current.movedDistance += Math.hypot(dx, dy);
 
-      const cellPx = BASE_CELL_SIZE * cameraRef.current.zoom;
+      const hexR = BASE_HEX_RADIUS * cameraRef.current.zoom;
       cameraRef.current = clampCamera({
         ...cameraRef.current,
-        cx: cameraRef.current.cx - dx / cellPx,
-        cy: cameraRef.current.cy - dy / cellPx,
+        cx: cameraRef.current.cx - dx / hexR,
+        cy: cameraRef.current.cy - dy / hexR,
       });
       drawChart();
     } else if (pts.length >= 2) {
@@ -521,7 +893,7 @@ export const SectorChartModal: React.FC<SectorChartModalProps> = ({
       const dist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
 
       const oldCam = cameraRef.current;
-      const oldCellPx = BASE_CELL_SIZE * oldCam.zoom;
+      const oldHexR = BASE_HEX_RADIUS * oldCam.zoom;
       const scaleRatio =
         gestureRef.current.lastPinchDist > 8
           ? dist / gestureRef.current.lastPinchDist
@@ -530,17 +902,16 @@ export const SectorChartModal: React.FC<SectorChartModalProps> = ({
         MIN_ZOOM,
         Math.min(MAX_ZOOM, oldCam.zoom * scaleRatio),
       );
-      const nextCellPx = BASE_CELL_SIZE * nextZoom;
+      const nextHexR = BASE_HEX_RADIUS * nextZoom;
 
-      // Keep grid point under pinch midpoint anchored smoothly
-      const gridAtMidX =
-        oldCam.cx + (gestureRef.current.lastMidX - width * 0.5) / oldCellPx;
-      const gridAtMidY =
-        oldCam.cy + (gestureRef.current.lastMidY - height * 0.5) / oldCellPx;
+      const planeAtMidX =
+        oldCam.cx + (gestureRef.current.lastMidX - width * 0.5) / oldHexR;
+      const planeAtMidY =
+        oldCam.cy + (gestureRef.current.lastMidY - height * 0.5) / oldHexR;
 
       cameraRef.current = clampCamera({
-        cx: gridAtMidX - (midX - width * 0.5) / nextCellPx,
-        cy: gridAtMidY - (midY - height * 0.5) / nextCellPx,
+        cx: planeAtMidX - (midX - width * 0.5) / nextHexR,
+        cy: planeAtMidY - (midY - height * 0.5) / nextHexR,
         zoom: nextZoom,
       });
 
@@ -568,12 +939,12 @@ export const SectorChartModal: React.FC<SectorChartModalProps> = ({
     if (wasTap && e.type === 'pointerup') {
       const { width, height } = sizeRef.current;
       const { cx, cy, zoom } = cameraRef.current;
-      const cellPx = BASE_CELL_SIZE * zoom;
-      const gx = Math.floor(cx + (lx - width * 0.5) / cellPx);
-      const gy = Math.floor(cy + (ly - height * 0.5) / cellPx);
-      if (gx >= 0 && gx < state.gridSize && gy >= 0 && gy < state.gridSize) {
-        setSelectedCoords({ x: gx, y: gy });
-      }
+      const hexR = BASE_HEX_RADIUS * zoom;
+      const planeX = cx + (lx - width * 0.5) / hexR;
+      const planeY = cy + (ly - height * 0.5) / hexR;
+      const { q, r } = hexPlaneToAxial(planeX, planeY);
+      setSelectedCoords({ x: q, y: r });
+      setSideTab('INSPECTOR');
     }
 
     const remaining = Array.from(pointersRef.current.values());
@@ -587,6 +958,7 @@ export const SectorChartModal: React.FC<SectorChartModalProps> = ({
 
   const handleWheel = (e: React.WheelEvent<HTMLCanvasElement>) => {
     e.preventDefault();
+    cancelPanAnimation();
     const rect = e.currentTarget.getBoundingClientRect();
     const lx = e.clientX - rect.left;
     const ly = e.clientY - rect.top;
@@ -594,19 +966,19 @@ export const SectorChartModal: React.FC<SectorChartModalProps> = ({
 
     const factor = e.deltaY < 0 ? 1.15 : 0.87;
     const oldCam = cameraRef.current;
-    const oldCellPx = BASE_CELL_SIZE * oldCam.zoom;
+    const oldHexR = BASE_HEX_RADIUS * oldCam.zoom;
     const nextZoom = Math.max(
       MIN_ZOOM,
       Math.min(MAX_ZOOM, oldCam.zoom * factor),
     );
-    const nextCellPx = BASE_CELL_SIZE * nextZoom;
+    const nextHexR = BASE_HEX_RADIUS * nextZoom;
 
-    const gridX = oldCam.cx + (lx - width * 0.5) / oldCellPx;
-    const gridY = oldCam.cy + (ly - height * 0.5) / oldCellPx;
+    const planeX = oldCam.cx + (lx - width * 0.5) / oldHexR;
+    const planeY = oldCam.cy + (ly - height * 0.5) / oldHexR;
 
     cameraRef.current = clampCamera({
-      cx: gridX - (lx - width * 0.5) / nextCellPx,
-      cy: gridY - (ly - height * 0.5) / nextCellPx,
+      cx: planeX - (lx - width * 0.5) / nextHexR,
+      cy: planeY - (ly - height * 0.5) / nextHexR,
       zoom: nextZoom,
     });
     setZoomPercent(Math.round(cameraRef.current.zoom * 100));
@@ -615,7 +987,6 @@ export const SectorChartModal: React.FC<SectorChartModalProps> = ({
 
   let visitedCount = 0;
   let scannedCount = 0;
-  const totalSectors = state.gridSize * state.gridSize;
   for (const val of Object.values(state.discovery)) {
     if (val === 'VISITED') visitedCount++;
     else if (val === 'SCANNED') scannedCount++;
@@ -631,6 +1002,11 @@ export const SectorChartModal: React.FC<SectorChartModalProps> = ({
   const isSelectedCurrent =
     selectedCoords.x === state.currentGridX &&
     selectedCoords.y === state.currentGridY;
+  const isSelectedBookmarked = Boolean(state.bookmarks[selKey]);
+  const canBookmarkSelected =
+    selectedDiscovery === 'VISITED' || selectedDiscovery === 'SCANNED';
+
+  const totalBookmarkEntries = pinnedBookmarks.length + notableDiscoveries.length;
 
   const handleSeedSubmit = (e: React.FormEvent) => {
     e.preventDefault();
@@ -644,7 +1020,7 @@ export const SectorChartModal: React.FC<SectorChartModalProps> = ({
     <div
       role="dialog"
       aria-modal="true"
-      aria-label="32 by 32 Galactic Star Chart"
+      aria-label="Infinite Galactic Star Chart"
       className="fixed inset-0 z-40 flex items-center justify-center bg-[#03060E]/90 p-2.5 sm:p-5 overflow-hidden"
       onClick={(e) => {
         if (e.target === e.currentTarget) onClose();
@@ -659,7 +1035,7 @@ export const SectorChartModal: React.FC<SectorChartModalProps> = ({
             </h2>
             <p className="font-mono text-[11px] sm:text-xs text-slate-400 tabular-nums mt-0.5 truncate">
               Ship ({state.currentGridX}, {state.currentGridY}) · {visitedCount}{' '}
-              visited · {scannedCount} scanned · {totalSectors} sectors
+              charted · {scannedCount} scanned · Infinite expanse
             </p>
           </div>
           <button
@@ -672,11 +1048,14 @@ export const SectorChartModal: React.FC<SectorChartModalProps> = ({
           </button>
         </div>
 
-        {/* Main layout: Pan/Zoom Canvas + Sector Inspector */}
-        <div className="flex-1 min-h-0 grid grid-cols-1 lg:grid-cols-[minmax(0,1fr)_300px] overflow-hidden">
-          {/* Interactive Pan & Zoom 32x32 Canvas Area */}
-          <div className="relative flex flex-col min-h-[260px] lg:min-h-0 border-b lg:border-b-0 lg:border-r border-slate-800/80 bg-[#04070F]">
-            <div ref={viewportRef} className="relative flex-1 min-h-0 w-full overflow-hidden">
+        {/* Main layout: Unrestricted Pan/Zoom Canvas + Inspector / Bookmarks Sidebar */}
+        <div className="flex-1 min-h-0 grid grid-cols-1 lg:grid-cols-[minmax(0,1fr)_312px] overflow-hidden">
+          {/* Interactive Pan & Zoom Unbounded Canvas Area */}
+          <div className="relative flex flex-col min-h-[250px] lg:min-h-0 border-b lg:border-b-0 lg:border-r border-slate-800/80 bg-[#04070F]">
+            <div
+              ref={viewportRef}
+              className="relative flex-1 min-h-0 w-full overflow-hidden"
+            >
               <canvas
                 ref={canvasRef}
                 onPointerDown={handlePointerDown}
@@ -687,7 +1066,38 @@ export const SectorChartModal: React.FC<SectorChartModalProps> = ({
                 className="absolute inset-0 block w-full h-full touch-none cursor-grab active:cursor-grabbing"
               />
 
-              {/* Floating Pan/Zoom Controls */}
+              {/* Quick Bookmarks Toggle (bottom-left of chart viewport) */}
+              <div className="absolute bottom-3 left-3">
+                <button
+                  type="button"
+                  onClick={() =>
+                    setSideTab((prev) =>
+                      prev === 'BOOKMARKS' ? 'INSPECTOR' : 'BOOKMARKS',
+                    )
+                  }
+                  className={`h-10 px-3 rounded-lg border text-xs font-display font-medium flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap ${
+                    sideTab === 'BOOKMARKS'
+                      ? 'border-amber-400/70 bg-amber-500/20 text-amber-200'
+                      : 'border-slate-700/90 bg-[#0A1326]/92 hover:bg-[#132240] text-slate-200'
+                  }`}
+                >
+                  <Bookmark
+                    className={`w-3.5 h-3.5 shrink-0 ${
+                      sideTab === 'BOOKMARKS'
+                        ? 'text-amber-300 fill-amber-300/30'
+                        : 'text-amber-400/85'
+                    }`}
+                  />
+                  <span>Bookmarks</span>
+                  {totalBookmarkEntries > 0 && (
+                    <span className="font-mono text-[10px] text-slate-300/90 tabular-nums">
+                      ({totalBookmarkEntries})
+                    </span>
+                  )}
+                </button>
+              </div>
+
+              {/* Floating Pan/Zoom Controls (bottom-right of chart viewport) */}
               <div className="absolute bottom-3 right-3 flex items-center gap-1.5">
                 <button
                   type="button"
@@ -738,6 +1148,10 @@ export const SectorChartModal: React.FC<SectorChartModalProps> = ({
                   Scanned
                 </span>
                 <span className="inline-flex items-center gap-1.5">
+                  <span className="w-2.5 h-2.5 rounded-xs bg-amber-400/85 inline-block" />
+                  Pinned
+                </span>
+                <span className="inline-flex items-center gap-1.5">
                   <span className="w-2.5 h-2.5 rounded-xs bg-sky-400/30 border border-sky-400/50 inline-block" />
                   Nebula
                 </span>
@@ -748,192 +1162,484 @@ export const SectorChartModal: React.FC<SectorChartModalProps> = ({
             </div>
           </div>
 
-          {/* Selected Sector Inspector & Seed Controls */}
-          <div className="overflow-y-auto p-4 sm:p-5 flex flex-col justify-between gap-5 bg-[#080F1D]">
-            <div>
-              <div className="font-mono text-xs text-sky-400 tabular-nums">
-                Sector ({selectedCoords.x}, {selectedCoords.y})
-                {isSelectedCurrent ? ' · Current' : ''}
-              </div>
+          {/* Right / Bottom Panel: Tabbed Inspector & Bookmarks + Seed Controls */}
+          <div className="flex flex-col min-h-0 bg-[#080F1D]">
+            {/* Compact Tab Bar */}
+            <div className="grid grid-cols-2 border-b border-slate-800/80 shrink-0">
+              <button
+                type="button"
+                onClick={() => setSideTab('INSPECTOR')}
+                className={`py-2.5 px-3 font-display text-xs font-medium transition-colors cursor-pointer border-b-2 ${
+                  sideTab === 'INSPECTOR'
+                    ? 'border-sky-400 text-sky-200 bg-[#0C172B]/60'
+                    : 'border-transparent text-slate-400 hover:text-slate-200'
+                }`}
+              >
+                Sector Info
+              </button>
+              <button
+                type="button"
+                onClick={() => setSideTab('BOOKMARKS')}
+                className={`py-2.5 px-3 font-display text-xs font-medium transition-colors cursor-pointer border-b-2 flex items-center justify-center gap-1.5 ${
+                  sideTab === 'BOOKMARKS'
+                    ? 'border-amber-400 text-amber-200 bg-[#141724]/70'
+                    : 'border-transparent text-slate-400 hover:text-slate-200'
+                }`}
+              >
+                <Bookmark className="w-3.5 h-3.5 shrink-0" />
+                <span>Bookmarks</span>
+                {totalBookmarkEntries > 0 && (
+                  <span className="font-mono text-[10px] opacity-80 tabular-nums">
+                    ({totalBookmarkEntries})
+                  </span>
+                )}
+              </button>
+            </div>
 
-              {selectedDiscovery === 'VISITED' && selectedSector ? (
-                <div className="mt-2 space-y-4">
-                  <div>
-                    <h3 className="font-display text-lg font-semibold text-slate-50">
-                      {selectedSector.name}
-                    </h3>
-                    <p className="text-xs text-slate-400 mt-0.5">
-                      {formatSectorKindLabel(selectedSector)} ·{' '}
-                      {formatRegionLabel(selectedSector.regionKind)}
-                    </p>
-                  </div>
+            {/* Scrollable Body */}
+            <div className="flex-1 min-h-0 overflow-y-auto p-4 sm:p-5 flex flex-col justify-between gap-5">
+              {sideTab === 'INSPECTOR' ? (
+                <div>
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="font-mono text-xs text-sky-400 tabular-nums truncate">
+                      Sector ({selectedCoords.x}, {selectedCoords.y})
+                      {isSelectedCurrent ? ' · Current' : ''}
+                    </div>
 
-                  {/* Key astronomical metrics */}
-                  <div className="grid grid-cols-2 gap-3 pt-3 border-t border-slate-800/80">
-                    {selectedSector.kind === 'DEEP_SPACE' ? (
-                      <>
-                        <div>
-                          <div className="text-[11px] text-slate-500">
-                            Natural POIs
-                          </div>
-                          <div className="font-mono text-sm text-slate-100 tabular-nums mt-0.5">
-                            {selectedSector.pois.length}
-                          </div>
-                        </div>
-                        <div>
-                          <div className="text-[11px] text-slate-500">
-                            Nebula Gas
-                          </div>
-                          <div className="font-mono text-sm text-slate-100 mt-0.5">
-                            {selectedSector.nebula.isNebula ? 'Active' : 'Clear'}
-                          </div>
-                        </div>
-                      </>
-                    ) : (
-                      <>
-                        <div>
-                          <div className="text-[11px] text-slate-500">
-                            Primary
-                          </div>
-                          <div className="font-mono text-sm text-slate-100 mt-0.5 truncate">
-                            {selectedSector.stars
-                              .map((s) => formatStarClassification(s))
-                              .join(' / ')}
-                          </div>
-                        </div>
-                        <div>
-                          <div className="text-[11px] text-slate-500">
-                            Planets
-                          </div>
-                          <div className="font-mono text-sm text-slate-100 tabular-nums mt-0.5">
-                            {selectedSector.planets.length}
-                          </div>
-                        </div>
-                        <div>
-                          <div className="text-[11px] text-slate-500">Moons</div>
-                          <div className="font-mono text-sm text-slate-100 tabular-nums mt-0.5">
-                            {selectedSector.planets.reduce(
-                              (sum, p) => sum + p.moons.length,
-                              0,
-                            )}
-                          </div>
-                        </div>
-                        <div>
-                          <div className="text-[11px] text-slate-500">
-                            Asteroid Belts
-                          </div>
-                          <div className="font-mono text-sm text-slate-100 tabular-nums mt-0.5">
-                            {selectedSector.asteroidBelts.length}
-                          </div>
-                        </div>
-                      </>
+                    {canBookmarkSelected && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          onToggleBookmark(selectedCoords.x, selectedCoords.y)
+                        }
+                        aria-label={
+                          isSelectedBookmarked
+                            ? 'Remove sector bookmark'
+                            : 'Bookmark sector'
+                        }
+                        className={`h-7 px-2.5 rounded-md border font-mono text-[11px] flex items-center gap-1.5 transition-colors cursor-pointer shrink-0 whitespace-nowrap ${
+                          isSelectedBookmarked
+                            ? 'border-amber-400/70 bg-amber-500/20 text-amber-200 hover:bg-amber-500/30'
+                            : 'border-slate-700/90 bg-[#0D172B] hover:bg-[#152440] text-slate-300'
+                        }`}
+                      >
+                        <Bookmark
+                          className={`w-3.5 h-3.5 ${
+                            isSelectedBookmarked
+                              ? 'text-amber-300 fill-amber-300'
+                              : 'text-slate-400'
+                          }`}
+                        />
+                        {isSelectedBookmarked ? 'Pinned' : 'Pin'}
+                      </button>
                     )}
                   </div>
 
-                  {/* Clean unboxed natural metadata tags */}
-                  <div className="pt-3 border-t border-slate-800/80">
-                    <div className="text-[11px] text-slate-500 mb-1">
-                      Astronomical Tags
-                    </div>
-                    <div className="text-xs sm:text-sm text-slate-200 leading-relaxed">
-                      {selectedSector.tags
-                        .map((tag) => formatTagLabel(tag))
-                        .join(' · ')}
-                    </div>
-                  </div>
-
-                  {selectedSector.pois.length > 0 && (
-                    <div className="pt-3 border-t border-slate-800/80">
-                      <div className="text-[11px] text-slate-500 mb-1.5">
-                        Deep-Space Phenomena
+                  {selectedDiscovery === 'VISITED' && selectedSector ? (
+                    <div className="mt-2 space-y-4">
+                      <div>
+                        <h3 className="font-display text-lg font-semibold text-slate-50">
+                          {selectedSector.name}
+                        </h3>
+                        <p className="text-xs text-slate-400 mt-0.5">
+                          {formatSectorKindLabel(selectedSector)} ·{' '}
+                          {formatRegionLabel(selectedSector.regionKind)}
+                        </p>
                       </div>
-                      <ul className="space-y-1 font-mono text-xs text-slate-300">
-                        {selectedSector.pois.map((poi) => (
-                          <li key={poi.id}>{poi.name}</li>
-                        ))}
-                      </ul>
+
+                      {/* Key astronomical metrics */}
+                      <div className="grid grid-cols-2 gap-3 pt-3 border-t border-slate-800/80">
+                        {selectedSector.kind === 'DEEP_SPACE' ? (
+                          <>
+                            <div>
+                              <div className="text-[11px] text-slate-500">
+                                Natural POIs
+                              </div>
+                              <div className="font-mono text-sm text-slate-100 tabular-nums mt-0.5">
+                                {selectedSector.pois.length}
+                              </div>
+                            </div>
+                            <div>
+                              <div className="text-[11px] text-slate-500">
+                                Nebula Gas
+                              </div>
+                              <div className="font-mono text-sm text-slate-100 mt-0.5">
+                                {selectedSector.nebula.isNebula
+                                  ? 'Active'
+                                  : 'Clear'}
+                              </div>
+                            </div>
+                          </>
+                        ) : (
+                          <>
+                            <div>
+                              <div className="text-[11px] text-slate-500">
+                                Primary
+                              </div>
+                              <div className="font-mono text-sm text-slate-100 mt-0.5 truncate">
+                                {selectedSector.stars
+                                  .map((s) => formatStarClassification(s))
+                                  .join(' / ')}
+                              </div>
+                            </div>
+                            <div>
+                              <div className="text-[11px] text-slate-500">
+                                Planets
+                              </div>
+                              <div className="font-mono text-sm text-slate-100 tabular-nums mt-0.5">
+                                {selectedSector.planets.length}
+                              </div>
+                            </div>
+                            <div>
+                              <div className="text-[11px] text-slate-500">
+                                Moons
+                              </div>
+                              <div className="font-mono text-sm text-slate-100 tabular-nums mt-0.5">
+                                {selectedSector.planets.reduce(
+                                  (sum, p) => sum + p.moons.length,
+                                  0,
+                                )}
+                              </div>
+                            </div>
+                            <div>
+                              <div className="text-[11px] text-slate-500">
+                                Asteroid Belts
+                              </div>
+                              <div className="font-mono text-sm text-slate-100 tabular-nums mt-0.5">
+                                {selectedSector.asteroidBelts.length}
+                              </div>
+                            </div>
+                          </>
+                        )}
+                      </div>
+
+                      {/* Clean unboxed natural metadata tags */}
+                      <div className="pt-3 border-t border-slate-800/80">
+                        <div className="text-[11px] text-slate-500 mb-1">
+                          Astronomical Tags
+                        </div>
+                        <div className="text-xs sm:text-sm text-slate-200 leading-relaxed">
+                          {selectedSector.tags
+                            .map((tag) => formatTagLabel(tag))
+                            .join(' · ')}
+                        </div>
+                      </div>
+
+                      {selectedSector.sightedPhenomena.length > 0 && (
+                        <div className="pt-3 border-t border-slate-800/80">
+                          <div className="text-[11px] text-slate-500 mb-1.5">
+                            Sighted Cosmic Phenomena
+                          </div>
+                          <ul className="space-y-1.5">
+                            {selectedSector.sightedPhenomena.map((kind) => (
+                              <li
+                                key={kind}
+                                className="flex items-center justify-between gap-2 text-xs"
+                              >
+                                <span className="inline-flex items-center gap-1.5 font-display font-medium text-slate-100">
+                                  <span
+                                    className="w-2 h-2 rounded-xs rotate-45 shrink-0"
+                                    style={{
+                                      backgroundColor:
+                                        getPhenomenonAccentColor(kind),
+                                    }}
+                                  />
+                                  {formatPhenomenonKindName(kind)}
+                                </span>
+                                <span className="font-mono text-[10px] text-slate-400 truncate">
+                                  {formatPhenomenonSubtitle(kind)}
+                                </span>
+                              </li>
+                            ))}
+                          </ul>
+                        </div>
+                      )}
+
+                      {selectedSector.sightedSpecies.length > 0 && (
+                        <div className="pt-3 border-t border-slate-800/80">
+                          <div className="text-[11px] text-slate-500 mb-1.5">
+                            Sighted Spaceborne Life
+                          </div>
+                          <ul className="space-y-1.5">
+                            {selectedSector.sightedSpecies.map((species) => (
+                              <li
+                                key={species}
+                                className="flex items-center justify-between gap-2 text-xs"
+                              >
+                                <span className="inline-flex items-center gap-1.5 font-display font-medium text-slate-100">
+                                  <span
+                                    className="w-2 h-2 rounded-full shrink-0"
+                                    style={{
+                                      backgroundColor:
+                                        getBioSpeciesAccentColor(species),
+                                    }}
+                                  />
+                                  {formatBioSpeciesName(species)}
+                                </span>
+                                <span className="font-mono text-[10px] text-slate-400 truncate">
+                                  {formatBioSpeciesHabitat(species)}
+                                </span>
+                              </li>
+                            ))}
+                          </ul>
+                        </div>
+                      )}
+
+                      {selectedSector.pois.length > 0 && (
+                        <div className="pt-3 border-t border-slate-800/80">
+                          <div className="text-[11px] text-slate-500 mb-1.5">
+                            Deep-Space Phenomena
+                          </div>
+                          <ul className="space-y-1 font-mono text-xs text-slate-300">
+                            {selectedSector.pois.map((poi) => (
+                              <li key={poi.id}>{poi.name}</li>
+                            ))}
+                          </ul>
+                        </div>
+                      )}
                     </div>
-                  )}
-                </div>
-              ) : selectedDiscovery === 'SCANNED' && selectedSector ? (
-                <div className="mt-2 space-y-2.5">
-                  <h3 className="font-display text-base font-semibold text-slate-200">
-                    {selectedSector.kind === 'EXOTIC_SYSTEM'
-                      ? 'Exotic Gravitational Signature'
-                      : selectedSector.stars.length > 0
-                        ? 'Stellar Signature Detected'
-                        : selectedSector.nebula.isNebula
-                          ? 'Nebula Gas Cloud'
-                          : 'Empty Deep Space'}
-                  </h3>
-                  <p className="text-xs sm:text-sm text-slate-400 leading-relaxed">
-                    {selectedSector.kind === 'EXOTIC_SYSTEM'
-                      ? 'Long-range sensors register an intense compact-object anomaly. Enter sector to chart its remnant class.'
-                      : selectedSector.stars.length > 0
-                        ? 'Long-range sensors register stellar radiation in this sector. Enter to chart spectral class and planetary orbits.'
-                        : 'No stellar mass detected on long-range scan. Enter to sweep for rogue worlds, comets, or nebula pockets.'}
-                  </p>
-                  {selectedSector.nebula.isNebula && (
-                    <div className="text-xs text-slate-300 pt-1 flex items-center gap-2">
-                      <span
-                        className="w-2.5 h-2.5 rounded-full inline-block shrink-0"
-                        style={{
-                          backgroundColor: selectedSector.nebula.tintHex,
-                        }}
-                      />
-                      <span>Nebula gas concentration detected</span>
+                  ) : selectedDiscovery === 'SCANNED' && selectedSector ? (
+                    <div className="mt-2 space-y-2.5">
+                      <h3 className="font-display text-base font-semibold text-slate-200">
+                        {selectedSector.kind === 'EXOTIC_SYSTEM'
+                          ? 'Exotic Gravitational Signature'
+                          : selectedSector.stars.length > 0
+                            ? 'Stellar Signature Detected'
+                            : selectedSector.nebula.isNebula
+                              ? 'Nebula Gas Cloud'
+                              : 'Empty Deep Space'}
+                      </h3>
+                      <p className="text-xs sm:text-sm text-slate-400 leading-relaxed">
+                        {selectedSector.kind === 'EXOTIC_SYSTEM'
+                          ? 'Long-range sensors register an intense compact-object anomaly. Enter sector to chart its remnant class.'
+                          : selectedSector.stars.length > 0
+                            ? 'Long-range sensors register stellar radiation in this sector. Enter to chart spectral class and planetary orbits.'
+                            : 'No stellar mass detected on long-range scan. Enter to sweep for rogue worlds, comets, or nebula pockets.'}
+                      </p>
+                      {selectedSector.nebula.isNebula && (
+                        <div className="text-xs text-slate-300 pt-1 flex items-center gap-2">
+                          <span
+                            className="w-2.5 h-2.5 rounded-full inline-block shrink-0"
+                            style={{
+                              backgroundColor: selectedSector.nebula.tintHex,
+                            }}
+                          />
+                          <span>Nebula gas concentration detected</span>
+                        </div>
+                      )}
+                    </div>
+                  ) : (
+                    <div className="mt-2 space-y-2">
+                      <h3 className="font-display text-base font-semibold text-slate-400">
+                        Unexplored Space
+                      </h3>
+                      <p className="text-xs sm:text-sm text-slate-500 leading-relaxed">
+                        Beyond sensor range. Warp into an orthogonally adjacent
+                        sector to scan this coordinate.
+                      </p>
                     </div>
                   )}
                 </div>
               ) : (
-                <div className="mt-2 space-y-2">
-                  <h3 className="font-display text-base font-semibold text-slate-400">
-                    Unexplored Space
-                  </h3>
-                  <p className="text-xs sm:text-sm text-slate-500 leading-relaxed">
-                    Beyond sensor range. Warp into an orthogonally adjacent
-                    sector to scan this coordinate.
+                <div className="space-y-5">
+                  <p className="text-[11px] text-slate-400 leading-relaxed">
+                    Tap any bookmark or notable discovery to smoothly pan and
+                    center the Star Chart onto its coordinates.
                   </p>
+
+                  {/* User Pinned Sectors */}
+                  <div>
+                    <div className="flex items-center justify-between text-[11px] font-mono text-amber-300/90 uppercase tracking-wider mb-2">
+                      <span className="flex items-center gap-1.5">
+                        <Bookmark className="w-3 h-3" />
+                        Pinned Sectors
+                      </span>
+                      <span className="tabular-nums">
+                        {pinnedBookmarks.length}
+                      </span>
+                    </div>
+
+                    {pinnedBookmarks.length === 0 ? (
+                      <div className="rounded-lg border border-slate-800/80 bg-[#050A14]/70 px-3 py-2.5 text-xs text-slate-500">
+                        Select any visited or scanned sector and tap{' '}
+                        <span className="text-slate-300 font-mono">Pin</span> to
+                        save it here.
+                      </div>
+                    ) : (
+                      <div className="space-y-1">
+                        {pinnedBookmarks.map((bm) => {
+                          const sector = state.sectors[bm.sectorKey];
+                          const disc = getDiscoveryState(
+                            state.discovery,
+                            bm.gridX,
+                            bm.gridY,
+                          );
+                          const displayName =
+                            disc === 'VISITED' && sector
+                              ? sector.name
+                              : bm.label;
+                          const isSelected =
+                            selectedCoords.x === bm.gridX &&
+                            selectedCoords.y === bm.gridY;
+
+                          return (
+                            <div
+                              key={bm.sectorKey}
+                              className={`flex items-center gap-1.5 rounded-lg border transition-colors ${
+                                isSelected
+                                  ? 'border-sky-400/60 bg-sky-950/35'
+                                  : 'border-slate-800/70 bg-[#0B1427]/70 hover:bg-[#11203D]'
+                              }`}
+                            >
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  panToSector(bm.gridX, bm.gridY, 1.05)
+                                }
+                                className="flex-1 min-w-0 text-left px-2.5 py-2 cursor-pointer"
+                              >
+                                <div className="flex items-center justify-between gap-2">
+                                  <span className="font-display text-xs font-medium text-slate-100 truncate">
+                                    {displayName}
+                                  </span>
+                                  <span className="font-mono text-[10px] text-sky-300 tabular-nums shrink-0">
+                                    ({bm.gridX}, {bm.gridY})
+                                  </span>
+                                </div>
+                                <div className="font-mono text-[10px] text-slate-400 mt-0.5 truncate">
+                                  {disc === 'VISITED' && sector
+                                    ? formatSectorKindLabel(sector)
+                                    : 'Scanned sector'}
+                                </div>
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  onToggleBookmark(bm.gridX, bm.gridY)
+                                }
+                                aria-label={`Unpin ${displayName}`}
+                                className="w-8 h-8 mr-1 rounded-md hover:bg-slate-800/90 text-slate-500 hover:text-amber-300 flex items-center justify-center transition-colors cursor-pointer shrink-0"
+                              >
+                                <X className="w-3.5 h-3.5" />
+                              </button>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Automatic Notable Discoveries */}
+                  <div className="pt-3 border-t border-slate-800/80">
+                    <div className="flex items-center justify-between text-[11px] font-mono text-sky-300/90 uppercase tracking-wider mb-2">
+                      <span className="flex items-center gap-1.5">
+                        <Sparkles className="w-3 h-3" />
+                        Notable Discoveries
+                      </span>
+                      <span className="tabular-nums">
+                        {notableDiscoveries.length}
+                      </span>
+                    </div>
+
+                    {notableDiscoveries.length === 0 ? (
+                      <div className="rounded-lg border border-slate-800/80 bg-[#050A14]/70 px-3 py-2.5 text-xs text-slate-500">
+                        Sighted cosmic phenomena, spaceborne lifeforms, black
+                        holes, neutron stars, white dwarfs, trinary systems, and
+                        exotic signals appear here automatically as you explore.
+                      </div>
+                    ) : (
+                      <div className="space-y-1">
+                        {notableDiscoveries.map((item) => {
+                          const isSelected =
+                            selectedCoords.x === item.gridX &&
+                            selectedCoords.y === item.gridY;
+                          const isPinned = Boolean(
+                            state.bookmarks[sectorKey(item.gridX, item.gridY)],
+                          );
+
+                          return (
+                            <button
+                              key={item.key}
+                              type="button"
+                              onClick={() =>
+                                panToSector(item.gridX, item.gridY, 1.05)
+                              }
+                              className={`w-full text-left px-2.5 py-2 rounded-lg border transition-colors cursor-pointer ${
+                                isSelected
+                                  ? 'border-sky-400/60 bg-sky-950/35'
+                                  : 'border-slate-800/70 bg-[#0B1427]/60 hover:bg-[#11203D]'
+                              }`}
+                            >
+                              <div className="flex items-center justify-between gap-2">
+                                <div className="flex items-center gap-2 min-w-0">
+                                  <span
+                                    className="w-2 h-2 rounded-full shrink-0"
+                                    style={{
+                                      backgroundColor: item.accentColor,
+                                    }}
+                                  />
+                                  <span className="font-display text-xs font-medium text-slate-100 truncate">
+                                    {item.title}
+                                  </span>
+                                </div>
+                                <span className="font-mono text-[10px] text-sky-300 tabular-nums shrink-0">
+                                  ({item.gridX}, {item.gridY})
+                                </span>
+                              </div>
+                              <div className="flex items-center justify-between gap-2 mt-0.5 pl-4 font-mono text-[10px] text-slate-400">
+                                <span>{item.category}</span>
+                                {isPinned && (
+                                  <span className="text-amber-300/90">
+                                    Pinned
+                                  </span>
+                                )}
+                              </div>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
                 </div>
               )}
-            </div>
 
-            {/* Universe Seed & Reset Controls */}
-            <div className="pt-4 border-t border-slate-800/80 space-y-3 shrink-0">
-              <form onSubmit={handleSeedSubmit} className="space-y-2">
-                <label
-                  htmlFor="galaxy-seed-input"
-                  className="block text-xs text-slate-400"
-                >
-                  Galaxy Seed
-                </label>
-                <div className="flex gap-2">
-                  <input
-                    id="galaxy-seed-input"
-                    type="text"
-                    value={seedDraft}
-                    onChange={(e) => setSeedDraft(e.target.value)}
-                    maxLength={24}
-                    spellCheck={false}
-                    className="flex-1 min-w-0 h-10 px-3 rounded-lg border border-slate-700 bg-[#050811] font-mono text-xs text-slate-100 uppercase tracking-wider focus:outline-none focus:border-sky-400"
-                  />
-                  <button
-                    type="submit"
-                    className="h-10 px-3.5 rounded-lg border border-slate-700 bg-[#0F1A30] hover:bg-[#172747] text-xs font-medium text-slate-100 whitespace-nowrap shrink-0 transition-colors cursor-pointer"
+              {/* Universe Seed & Reset Controls */}
+              <div className="pt-4 border-t border-slate-800/80 space-y-3 shrink-0">
+                <form onSubmit={handleSeedSubmit} className="space-y-2">
+                  <label
+                    htmlFor="galaxy-seed-input"
+                    className="block text-xs text-slate-400"
                   >
-                    Load
-                  </button>
-                </div>
-              </form>
+                    Galaxy Seed
+                  </label>
+                  <div className="flex gap-2">
+                    <input
+                      id="galaxy-seed-input"
+                      type="text"
+                      value={seedDraft}
+                      onChange={(e) => setSeedDraft(e.target.value)}
+                      maxLength={24}
+                      spellCheck={false}
+                      className="flex-1 min-w-0 h-10 px-3 rounded-lg border border-slate-700 bg-[#050811] font-mono text-xs text-slate-100 uppercase tracking-wider focus:outline-none focus:border-sky-400"
+                    />
+                    <button
+                      type="submit"
+                      className="h-10 px-3.5 rounded-lg border border-slate-700 bg-[#0F1A30] hover:bg-[#172747] text-xs font-medium text-slate-100 whitespace-nowrap shrink-0 transition-colors cursor-pointer"
+                    >
+                      Load
+                    </button>
+                  </div>
+                </form>
 
-              <button
-                type="button"
-                onClick={onGenerateNewSeed}
-                className="w-full h-11 px-4 rounded-lg bg-sky-500 hover:bg-sky-400 active:scale-[0.99] text-[#040914] font-display text-sm font-semibold flex items-center justify-center gap-2 transition-all cursor-pointer whitespace-nowrap"
-              >
-                <RefreshCw className="w-4 h-4" />
-                New Seed
-              </button>
+                <button
+                  type="button"
+                  onClick={onGenerateNewSeed}
+                  className="w-full h-11 px-4 rounded-lg bg-sky-500 hover:bg-sky-400 active:scale-[0.99] text-[#040914] font-display text-sm font-semibold flex items-center justify-center gap-2 transition-all cursor-pointer whitespace-nowrap"
+                >
+                  <RefreshCw className="w-4 h-4" />
+                  New Seed
+                </button>
+              </div>
             </div>
           </div>
         </div>

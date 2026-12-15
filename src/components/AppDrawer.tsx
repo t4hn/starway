@@ -5,6 +5,7 @@ import {
   ChevronLeft,
   Compass,
   Crosshair,
+  FlaskConical,
   Map as MapIcon,
   Orbit,
   Package,
@@ -12,33 +13,66 @@ import {
   Radio,
   RefreshCw,
   Sliders,
+  Sparkles,
   Volume2,
   VolumeX,
   Wrench,
   X,
 } from 'lucide-react';
 import {
+  GalaxyConfig,
   NavigationWaypoint,
+  RadarSettings,
   UniverseState,
   WaypointTargetKind,
 } from '../types/universe';
 import { getCurrentSector } from '../simulation/engine';
 import {
+  detectGalaxyPreset,
+  formatBioSpeciesHabitat,
+  formatBioSpeciesName,
+  formatModifierMultiplier,
+  formatModifierValueLabel,
+  formatPhenomenonKindName,
+  formatPhenomenonSubtitle,
   formatPlanetCategory,
   formatRegionLabel,
   formatSectorKindLabel,
   formatStarClassification,
   formatTagLabel,
+  GalaxyModifierKey,
+  getBioSpeciesAccentColor,
+  getPhenomenonAccentColor,
 } from '../simulation/worldGen';
 
 export type JoystickSide = 'right' | 'left';
 type DrawerView = 'HOME' | 'TELEMETRY' | 'OPTIONS';
 
+export type RadarFilterKey = Exclude<keyof RadarSettings, 'enabled'>;
+
+const RADAR_FILTER_OPTIONS: readonly {
+  key: RadarFilterKey;
+  label: string;
+  description: string;
+}[] = [
+  {
+    key: 'showBioSignatures',
+    label: 'Show Bio-Signatures',
+    description: 'Pulsing organic pips for nearby spaceborne life',
+  },
+  {
+    key: 'showPhenomena',
+    label: 'Show Anomalies / Phenomena',
+    description: 'Cosmic phenomena, EM pulse waves & eccentric comets',
+  },
+];
+
 export interface AppDrawerProps {
   isOpen: boolean;
+  suppressEscape?: boolean;
   state: UniverseState;
   joystickSide: JoystickSide;
-  showMinimap: boolean;
+  radarSettings: RadarSettings;
   muted: boolean;
   onClose: () => void;
   onOpenStarChart: () => void;
@@ -46,8 +80,11 @@ export interface AppDrawerProps {
   onSetWaypoint: (waypoint: NavigationWaypoint | null) => void;
   onChangeJoystickSide: (side: JoystickSide) => void;
   onToggleMinimap: () => void;
+  onToggleRadarFilter: (key: RadarFilterKey) => void;
   onToggleMute: () => void;
-  onGenerateNewSeed: () => void;
+  onOpenNewGalaxyModal: () => void;
+  onDebugSpawnBioNearShip: () => void;
+  onDebugSpawnPhenomenaNearShip: () => void;
   onOfflineSubsystemTap: (subsystemName: string) => void;
 }
 
@@ -64,11 +101,60 @@ const OFFLINE_TILES = [
   { id: 'logbook', label: 'Logbook', icon: BookOpen },
 ] as const;
 
+const MODIFIER_BADGE_ITEMS: readonly {
+  key: GalaxyModifierKey;
+  shortLabel: string;
+}[] = [
+  { key: 'starDensity', shortLabel: 'Stars' },
+  { key: 'nebulaCoverage', shortLabel: 'Nebulae' },
+  { key: 'exoticFrequency', shortLabel: 'Exotics' },
+  { key: 'phenomenaRarity', shortLabel: 'Phenomena' },
+  { key: 'lifeRarity', shortLabel: 'Life' },
+  { key: 'planetAbundance', shortLabel: 'Planets' },
+];
+
+const GalaxyModifierBadges: React.FC<{ config: GalaxyConfig }> = ({
+  config,
+}) => {
+  return (
+    <div className="flex flex-wrap gap-1.5">
+      {MODIFIER_BADGE_ITEMS.map(({ key, shortLabel }) => {
+        const val = config[key];
+        const qual = formatModifierValueLabel(key, val);
+        const mult = formatModifierMultiplier(val);
+        const isDefault = Math.abs(val - 1.0) < 0.005;
+        const isNone = val <= 0.001;
+        const isBoosted = val > 1.005;
+
+        const badgeClass = isNone
+          ? 'border-slate-700/80 bg-[#0A101E] text-slate-400'
+          : isDefault
+            ? 'border-slate-800/90 bg-[#0B1528]/80 text-slate-300'
+            : isBoosted
+              ? 'border-sky-500/40 bg-sky-950/35 text-sky-200'
+              : 'border-amber-500/35 bg-amber-950/25 text-amber-200';
+
+        return (
+          <span
+            key={key}
+            className={`inline-flex items-center gap-1 px-2 py-1 rounded-md border font-mono text-[10.5px] leading-none tabular-nums whitespace-nowrap ${badgeClass}`}
+          >
+            <span className="text-slate-400">{shortLabel}:</span>
+            <span className="font-medium">{qual}</span>
+            <span className="opacity-70">{mult}</span>
+          </span>
+        );
+      })}
+    </div>
+  );
+};
+
 export const AppDrawer: React.FC<AppDrawerProps> = ({
   isOpen,
+  suppressEscape = false,
   state,
   joystickSide,
-  showMinimap,
+  radarSettings,
   muted,
   onClose,
   onOpenStarChart,
@@ -76,8 +162,11 @@ export const AppDrawer: React.FC<AppDrawerProps> = ({
   onSetWaypoint,
   onChangeJoystickSide,
   onToggleMinimap,
+  onToggleRadarFilter,
   onToggleMute,
-  onGenerateNewSeed,
+  onOpenNewGalaxyModal,
+  onDebugSpawnBioNearShip,
+  onDebugSpawnPhenomenaNearShip,
   onOfflineSubsystemTap,
 }) => {
   const [view, setView] = useState<DrawerView>('HOME');
@@ -89,6 +178,7 @@ export const AppDrawer: React.FC<AppDrawerProps> = ({
     }
 
     const handleKeyDown = (e: KeyboardEvent) => {
+      if (suppressEscape) return;
       if (e.key === 'Escape') {
         e.preventDefault();
         if (view !== 'HOME') {
@@ -100,12 +190,13 @@ export const AppDrawer: React.FC<AppDrawerProps> = ({
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [isOpen, view, onClose]);
+  }, [isOpen, suppressEscape, view, onClose]);
 
   if (!isOpen) return null;
 
+  const activePreset = detectGalaxyPreset(state.galaxyConfig);
+
   const sector = getCurrentSector(state);
-  const totalSectors = state.gridSize * state.gridSize;
   let visitedCount = 0;
   for (const val of Object.values(state.discovery)) {
     if (val === 'VISITED') visitedCount++;
@@ -186,7 +277,7 @@ export const AppDrawer: React.FC<AppDrawerProps> = ({
         </div>
 
         {/* Drawer Body */}
-        <div className="overflow-y-auto px-5 py-5 space-y-5 pb-[max(1.5rem,env(safe-area-inset-bottom,24px))]">
+        <div className="overflow-y-auto touch-pan-y px-5 py-5 space-y-5 pb-[max(1.5rem,env(safe-area-inset-bottom,24px))]">
           {view === 'HOME' && (
             <>
               {/* Top Telemetry Card */}
@@ -204,7 +295,7 @@ export const AppDrawer: React.FC<AppDrawerProps> = ({
                   <div className="text-right shrink-0">
                     <div className="text-[11px] text-slate-500">Charted</div>
                     <div className="font-mono text-sm font-medium text-slate-200 tabular-nums">
-                      {visitedCount}/{totalSectors}
+                      {visitedCount} {visitedCount === 1 ? 'sector' : 'sectors'}
                     </div>
                   </div>
                 </div>
@@ -377,6 +468,198 @@ export const AppDrawer: React.FC<AppDrawerProps> = ({
                   {sector.tags.map((tag) => formatTagLabel(tag)).join(' · ')}
                 </div>
               </div>
+
+              {/* Sighted Cosmic Phenomena (logged via proximity scan) */}
+              {sector.sightedPhenomena.length > 0 && (
+                <div className="pt-3 border-t border-slate-800/80">
+                  <div className="flex items-center justify-between text-xs text-slate-500 mb-2">
+                    <span>Cosmic Phenomena</span>
+                    <span className="font-mono text-[10px] text-fuchsia-300/85">
+                      Sighted
+                    </span>
+                  </div>
+                  <div className="space-y-1.5">
+                    {sector.sightedPhenomena.map((kind) => {
+                      const matchingActive =
+                        state.phenomenaState.sectorKey === sector.key
+                          ? state.phenomenaState.activePhenomena.find(
+                              (p) => p.kind === kind,
+                            )
+                          : undefined;
+                      const accent = getPhenomenonAccentColor(kind);
+                      const isWp =
+                        matchingActive !== undefined &&
+                        state.activeWaypoint?.targetKind === 'PHENOMENON' &&
+                        state.activeWaypoint.targetId === matchingActive.id;
+
+                      if (matchingActive) {
+                        return (
+                          <button
+                            key={kind}
+                            type="button"
+                            onClick={() =>
+                              toggleWaypoint(
+                                'PHENOMENON',
+                                matchingActive.id,
+                                matchingActive.name,
+                                accent,
+                              )
+                            }
+                            className={`w-full flex items-center justify-between gap-2 text-xs px-2.5 py-2 rounded-lg border transition-colors cursor-pointer ${
+                              isWp
+                                ? 'border-emerald-500/55 bg-emerald-950/35 text-emerald-100'
+                                : 'border-slate-800/80 bg-[#0B1528]/70 hover:bg-[#0E1A33] text-slate-100'
+                            }`}
+                          >
+                            <div className="flex items-center gap-2 min-w-0">
+                              <span
+                                className="w-2.5 h-2.5 rounded-xs rotate-45 shrink-0"
+                                style={{ backgroundColor: accent }}
+                              />
+                              <span className="font-display font-medium truncate">
+                                {formatPhenomenonKindName(kind)}
+                              </span>
+                            </div>
+                            <div className="flex items-center gap-2 shrink-0">
+                              <span className="font-mono text-[11px] text-slate-400 truncate max-w-[130px]">
+                                {formatPhenomenonSubtitle(kind)}
+                              </span>
+                              <Crosshair
+                                className={`w-3.5 h-3.5 ${
+                                  isWp ? 'text-emerald-400' : 'text-slate-500'
+                                }`}
+                              />
+                            </div>
+                          </button>
+                        );
+                      }
+
+                      return (
+                        <div
+                          key={kind}
+                          className="flex items-center justify-between gap-2 text-xs px-2.5 py-2 rounded-lg border border-slate-800/80 bg-[#0B1528]/70"
+                        >
+                          <div className="flex items-center gap-2 min-w-0">
+                            <span
+                              className="w-2.5 h-2.5 rounded-xs rotate-45 shrink-0"
+                              style={{ backgroundColor: accent }}
+                            />
+                            <span className="font-display font-medium text-slate-100 truncate">
+                              {formatPhenomenonKindName(kind)}
+                            </span>
+                          </div>
+                          <span className="font-mono text-[11px] text-slate-400 truncate">
+                            {formatPhenomenonSubtitle(kind)}
+                          </span>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+
+              {/* Active Eccentric Comets */}
+              {state.phenomenaState.sectorKey === sector.key &&
+                state.phenomenaState.liveComets.length > 0 && (
+                  <div className="pt-3 border-t border-slate-800/80">
+                    <div className="flex items-center justify-between text-xs text-slate-500 mb-2">
+                      <span>Eccentric Comets</span>
+                      <span className="font-mono text-[10px]">
+                        Tap to chase
+                      </span>
+                    </div>
+                    <div className="space-y-1">
+                      {state.phenomenaState.liveComets.map((comet) => {
+                        const isWp =
+                          state.activeWaypoint?.targetKind === 'COMET' &&
+                          state.activeWaypoint.targetId === comet.data.id;
+                        const dist = Math.round(
+                          Math.hypot(
+                            comet.x - state.ship.x,
+                            comet.y - state.ship.y,
+                          ),
+                        );
+                        return (
+                          <button
+                            key={comet.data.id}
+                            type="button"
+                            onClick={() =>
+                              toggleWaypoint(
+                                'COMET',
+                                comet.data.id,
+                                comet.data.name,
+                                comet.data.ionColor,
+                              )
+                            }
+                            className={`w-full flex items-center justify-between gap-2 text-xs px-2.5 py-2 rounded-lg border transition-colors cursor-pointer ${
+                              isWp
+                                ? 'border-emerald-500/55 bg-emerald-950/35 text-emerald-100'
+                                : 'border-transparent hover:bg-[#0E1A33] text-slate-200'
+                            }`}
+                          >
+                            <div className="flex items-center gap-2 min-w-0">
+                              <span
+                                className="w-2.5 h-2.5 rounded-full shrink-0"
+                                style={{
+                                  backgroundColor: comet.data.ionColor,
+                                }}
+                              />
+                              <span className="font-mono truncate">
+                                {comet.data.name}
+                              </span>
+                            </div>
+                            <div className="flex items-center gap-2 shrink-0">
+                              <span className="font-mono text-slate-400 tabular-nums">
+                                {dist.toLocaleString('en-US')} u
+                              </span>
+                              <Crosshair
+                                className={`w-3.5 h-3.5 ${
+                                  isWp ? 'text-emerald-400' : 'text-slate-600'
+                                }`}
+                              />
+                            </div>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+
+              {/* Sighted Spaceborne Life (logged within < 1,000 u sensor/visual range) */}
+              {sector.sightedSpecies.length > 0 && (
+                <div className="pt-3 border-t border-slate-800/80">
+                  <div className="flex items-center justify-between text-xs text-slate-500 mb-2">
+                    <span>Spaceborne Life</span>
+                    <span className="font-mono text-[10px] text-teal-300/80">
+                      Sighted
+                    </span>
+                  </div>
+                  <div className="space-y-1.5">
+                    {sector.sightedSpecies.map((species) => (
+                      <div
+                        key={species}
+                        className="flex items-center justify-between gap-2 text-xs px-2.5 py-2 rounded-lg border border-slate-800/80 bg-[#0B1528]/70"
+                      >
+                        <div className="flex items-center gap-2 min-w-0">
+                          <span
+                            className="w-2 h-2 rounded-full shrink-0"
+                            style={{
+                              backgroundColor:
+                                getBioSpeciesAccentColor(species),
+                            }}
+                          />
+                          <span className="font-display font-medium text-slate-100 truncate">
+                            {formatBioSpeciesName(species)}
+                          </span>
+                        </div>
+                        <span className="font-mono text-[11px] text-slate-400 truncate">
+                          {formatBioSpeciesHabitat(species)}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
 
               {/* Tap-to-Waypoint Stars */}
               {sector.stars.length > 0 && (
@@ -591,37 +874,87 @@ export const AppDrawer: React.FC<AppDrawerProps> = ({
                   </div>
                 </div>
               )}
+              {/* Active Galaxy Rules Summary */}
+              <div className="pt-3 border-t border-slate-800/80 space-y-2">
+                <div className="flex items-center justify-between gap-2 text-xs">
+                  <span className="text-slate-500">Galaxy Modifiers</span>
+                  <span className="font-mono text-[11px] text-slate-300 tabular-nums truncate">
+                    {activePreset ? activePreset.label : 'Custom'} ·{' '}
+                    {state.globalSeed}
+                  </span>
+                </div>
+                <GalaxyModifierBadges config={state.galaxyConfig} />
+              </div>
             </div>
           )}
 
           {view === 'OPTIONS' && (
             <div className="space-y-5">
-              {/* Show Corner Minimap Toggle */}
-              <div className="flex items-center justify-between gap-4">
-                <div>
-                  <div className="font-display text-sm font-medium text-slate-100">
-                    Show Corner Minimap
+              {/* Dedicated Minimap Radar Options Group (extensible for future radar filters) */}
+              <div className="rounded-xl border border-slate-800/85 bg-[#0A1324]/70 p-4 space-y-3.5">
+                <div className="flex items-center justify-between gap-4">
+                  <div className="min-w-0">
+                    <div className="font-display text-sm font-semibold text-slate-100">
+                      Minimap Radar
+                    </div>
+                    <div className="text-xs text-slate-400 mt-0.5">
+                      Show corner radar for nearby bodies, hazards & waypoint
+                    </div>
                   </div>
-                  <div className="text-xs text-slate-400 mt-0.5">
-                    Circular radar for nearby bodies, hazards & waypoint
-                  </div>
-                </div>
-                <button
-                  type="button"
-                  onClick={onToggleMinimap}
-                  className={`h-9 px-3.5 rounded-lg border text-xs font-medium flex items-center gap-2 transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
-                    showMinimap
-                      ? 'border-sky-400/60 bg-sky-500/15 text-sky-200 hover:bg-sky-500/25'
-                      : 'border-slate-700/90 bg-[#0D182D] text-slate-400 hover:bg-[#152544]'
-                  }`}
-                >
-                  <Compass
-                    className={`w-4 h-4 ${
-                      showMinimap ? 'text-sky-300' : 'text-slate-500'
+                  <button
+                    type="button"
+                    onClick={onToggleMinimap}
+                    aria-pressed={radarSettings.enabled}
+                    className={`h-9 px-3.5 rounded-lg border text-xs font-medium flex items-center gap-2 transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
+                      radarSettings.enabled
+                        ? 'border-sky-400/60 bg-sky-500/15 text-sky-200 hover:bg-sky-500/25'
+                        : 'border-slate-700/90 bg-[#0D182D] text-slate-400 hover:bg-[#152544]'
                     }`}
-                  />
-                  {showMinimap ? 'On' : 'Off'}
-                </button>
+                  >
+                    <Compass
+                      className={`w-4 h-4 ${
+                        radarSettings.enabled ? 'text-sky-300' : 'text-slate-500'
+                      }`}
+                    />
+                    {radarSettings.enabled ? 'On' : 'Off'}
+                  </button>
+                </div>
+
+                {/* Collapsible Radar Layer Filters (only active when Show Corner Minimap is ON) */}
+                {radarSettings.enabled && (
+                  <div className="pt-3 border-t border-slate-800/80 space-y-3">
+                    {RADAR_FILTER_OPTIONS.map((filter) => {
+                      const active = radarSettings[filter.key];
+                      return (
+                        <div
+                          key={filter.key}
+                          className="flex items-center justify-between gap-4"
+                        >
+                          <div className="min-w-0">
+                            <div className="font-display text-xs sm:text-sm font-medium text-slate-200">
+                              {filter.label}
+                            </div>
+                            <div className="text-[11px] sm:text-xs text-slate-400 mt-0.5">
+                              {filter.description}
+                            </div>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => onToggleRadarFilter(filter.key)}
+                            aria-pressed={active}
+                            className={`h-8 px-3 rounded-lg border font-mono text-xs transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
+                              active
+                                ? 'border-teal-400/60 bg-teal-500/15 text-teal-200 hover:bg-teal-500/25'
+                                : 'border-slate-700/90 bg-[#0D182D] text-slate-400 hover:bg-[#152544]'
+                            }`}
+                          >
+                            {active ? 'On' : 'Off'}
+                          </button>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
               </div>
 
               {/* Joystick Handedness */}
@@ -689,29 +1022,59 @@ export const AppDrawer: React.FC<AppDrawerProps> = ({
                 </button>
               </div>
 
-              {/* Generate New Seed */}
+              {/* Active Galaxy Seed, Modifiers & New Seed Generator */}
               <div className="pt-4 border-t border-slate-800/80 space-y-3">
                 <div className="flex items-baseline justify-between gap-3">
                   <div>
                     <div className="font-display text-sm font-medium text-slate-100">
-                      Universe Seed
+                      Universe Seed & Rules
                     </div>
                     <div className="text-xs text-slate-400 mt-0.5">
-                      Resets all 1,024 sectors and fog of war
+                      {activePreset ? `${activePreset.label} preset` : 'Custom galaxy rules'}
                     </div>
                   </div>
-                  <div className="font-mono text-xs text-slate-300 tabular-nums shrink-0">
+                  <div className="font-mono text-xs text-sky-300 tabular-nums shrink-0">
                     {state.globalSeed}
                   </div>
                 </div>
 
+                <GalaxyModifierBadges config={state.galaxyConfig} />
+
                 <button
                   type="button"
-                  onClick={onGenerateNewSeed}
+                  onClick={onOpenNewGalaxyModal}
                   className="w-full h-11 px-4 rounded-lg bg-sky-500 hover:bg-sky-400 active:scale-[0.99] text-[#040914] font-display text-sm font-semibold flex items-center justify-center gap-2 transition-all cursor-pointer whitespace-nowrap"
                 >
                   <RefreshCw className="w-4 h-4" />
-                  Generate New Seed
+                  New Seed
+                </button>
+              </div>
+
+              {/* Developer Encounter & Phenomena Testing */}
+              <div className="pt-4 border-t border-slate-800/80 space-y-2.5">
+                <div>
+                  <div className="font-display text-sm font-medium text-slate-100">
+                    Encounter & Phenomena Testing
+                  </div>
+                  <div className="text-xs text-slate-400 mt-0.5">
+                    Preview rare cosmic phenomena, EM pulses, comets, or lifeforms nearby
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={onDebugSpawnPhenomenaNearShip}
+                  className="w-full h-10 px-4 rounded-lg border border-fuchsia-500/45 bg-fuchsia-950/30 hover:bg-fuchsia-900/40 active:scale-[0.99] text-fuchsia-200 font-display text-xs sm:text-sm font-medium flex items-center justify-center gap-2 transition-all cursor-pointer whitespace-nowrap"
+                >
+                  <Sparkles className="w-4 h-4 text-fuchsia-300 shrink-0" />
+                  Spawn Phenomenon & Comet (Debug)
+                </button>
+                <button
+                  type="button"
+                  onClick={onDebugSpawnBioNearShip}
+                  className="w-full h-10 px-4 rounded-lg border border-teal-500/45 bg-teal-950/35 hover:bg-teal-900/45 active:scale-[0.99] text-teal-200 font-display text-xs sm:text-sm font-medium flex items-center justify-center gap-2 transition-all cursor-pointer whitespace-nowrap"
+                >
+                  <FlaskConical className="w-4 h-4 text-teal-300 shrink-0" />
+                  Spawn Bio Near Ship (Debug)
                 </button>
               </div>
             </div>

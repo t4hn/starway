@@ -1,9 +1,13 @@
 import React, { useEffect, useRef } from 'react';
+import { Zap } from 'lucide-react';
 import { UniverseState } from '../types/universe';
 import { getCurrentSector } from '../simulation/engine';
+import { getHexVertices } from '../simulation/hexMath';
 import {
   getAsteroidTransform,
   getMoonPosition,
+  getPhenomenonAccentColor,
+  getPhenomenonPosition,
   getPlanetPosition,
   getStarPosition,
   resolveWaypointTarget,
@@ -11,10 +15,14 @@ import {
 
 export interface MinimapRadarProps {
   getLiveState: () => UniverseState;
+  showBioSignatures: boolean;
+  showPhenomena: boolean;
+  emInterferenceActive?: boolean;
   onOpenSystemMap: () => void;
 }
 
 const RADAR_RANGE_UNITS = 4600;
+const BIO_RADAR_RANGE_UNITS = 18125;
 
 /**
  * Compact translucent circular corner Minimap Radar.
@@ -22,10 +30,17 @@ const RADAR_RANGE_UNITS = 4600;
  */
 export const MinimapRadar: React.FC<MinimapRadarProps> = ({
   getLiveState,
+  showBioSignatures,
+  showPhenomena,
+  emInterferenceActive = false,
   onOpenSystemMap,
 }) => {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const wrapRef = useRef<HTMLButtonElement | null>(null);
+  const showBioRef = useRef<boolean>(showBioSignatures);
+  showBioRef.current = showBioSignatures;
+  const showPhenomenaRef = useRef<boolean>(showPhenomena);
+  showPhenomenaRef.current = showPhenomena;
 
   useEffect(() => {
     const wrap = wrapRef.current;
@@ -104,6 +119,26 @@ export const MinimapRadar: React.FC<MinimapRadarProps> = ({
         ctx.textAlign = 'center';
         ctx.textBaseline = 'top';
         ctx.fillText('N', half, 4);
+
+        // Hexagonal sector perimeter wall in ship-relative radar space
+        const hexVerts = getHexVertices(state.sectorHexRadius);
+        ctx.save();
+        ctx.beginPath();
+        for (let i = 0; i < hexVerts.length; i++) {
+          const vx = half + (hexVerts[i].x - sx0) * scale;
+          const vy = half + (hexVerts[i].y - sy0) * scale;
+          if (i === 0) ctx.moveTo(vx, vy);
+          else ctx.lineTo(vx, vy);
+        }
+        ctx.closePath();
+        ctx.strokeStyle = 'rgba(56, 189, 248, 0.16)';
+        ctx.lineWidth = 3.5;
+        ctx.stroke();
+        ctx.setLineDash([4, 3]);
+        ctx.strokeStyle = 'rgba(56, 189, 248, 0.62)';
+        ctx.lineWidth = 1.25;
+        ctx.stroke();
+        ctx.restore();
 
         // Nearby physical asteroid hazards
         ctx.fillStyle = 'rgba(251, 191, 36, 0.68)';
@@ -192,11 +227,202 @@ export const MinimapRadar: React.FC<MinimapRadarProps> = ({
           }
         }
 
+        // Rare Spaceborne Life Bio-Contacts (in-range pulsing pips + sector-wide pulsing perimeter pips)
+        if (showBioRef.current && state.ecology.sectorKey === sector.key) {
+          const drawBioPip = (
+            wx: number,
+            wy: number,
+            rgb: string,
+            hex: string,
+            phaseOffset: number,
+            baseRadius: number,
+          ) => {
+            const worldDx = wx - sx0;
+            const worldDy = wy - sy0;
+            const worldDist = Math.hypot(worldDx, worldDy);
+            if (worldDist > BIO_RADAR_RANGE_UNITS) return;
+
+            const dx = worldDx * scale;
+            const dy = worldDy * scale;
+            const pulse = 0.5 + 0.5 * Math.sin(state.worldTime * 3.4 + phaseOffset);
+
+            if (dx * dx + dy * dy <= maxR * maxR) {
+              const haloR = baseRadius + 2.1 + pulse * 2.4;
+
+              ctx.strokeStyle = `rgba(${rgb}, ${(0.28 + pulse * 0.42).toFixed(3)})`;
+              ctx.lineWidth = 1.1;
+              ctx.beginPath();
+              ctx.arc(half + dx, half + dy, haloR, 0, Math.PI * 2);
+              ctx.stroke();
+
+              ctx.fillStyle = hex;
+              ctx.beginPath();
+              ctx.arc(half + dx, half + dy, baseRadius, 0, Math.PI * 2);
+              ctx.fill();
+            } else {
+              // Distant bio-contact beyond local dish range: subtle pulsing organic edge pip on the radar ring
+              const ang = Math.atan2(worldDy, worldDx);
+              const prox = Math.max(
+                0,
+                Math.min(
+                  1,
+                  1 -
+                    (worldDist - RADAR_RANGE_UNITS) /
+                      (BIO_RADAR_RANGE_UNITS - RADAR_RANGE_UNITS),
+                ),
+              );
+              const edgeAlpha = 0.24 + prox * 0.34 + pulse * 0.32;
+              const arcSpan = 0.1 + pulse * 0.06;
+
+              ctx.strokeStyle = `rgba(${rgb}, ${edgeAlpha.toFixed(3)})`;
+              ctx.lineWidth = 2.1;
+              ctx.beginPath();
+              ctx.arc(half, half, maxR - 0.5, ang - arcSpan, ang + arcSpan);
+              ctx.stroke();
+
+              const ex = half + Math.cos(ang) * (maxR - 0.5);
+              const ey = half + Math.sin(ang) * (maxR - 0.5);
+              ctx.fillStyle = `rgba(${rgb}, ${Math.min(1, edgeAlpha + 0.16).toFixed(3)})`;
+              ctx.beginPath();
+              ctx.arc(ex, ey, 1.85 + pulse * 0.65, 0, Math.PI * 2);
+              ctx.fill();
+            }
+          };
+
+          state.ecology.leviathans.forEach((lev, i) => {
+            drawBioPip(lev.x, lev.y, '45, 212, 191', '#2DD4BF', i * 1.4, 2.6);
+          });
+
+          state.ecology.mantas.forEach((manta, i) => {
+            drawBioPip(manta.x, manta.y, '251, 191, 36', '#FBBF24', i * 1.1, 2.0);
+          });
+
+          state.ecology.swarmerClusters.forEach((cluster, i) => {
+            let cx = cluster.nestX;
+            let cy = cluster.nestY;
+            if (cluster.provoked && cluster.boids.length > 0) {
+              let bx = 0;
+              let by = 0;
+              for (const b of cluster.boids) {
+                bx += b.x;
+                by += b.y;
+              }
+              cx = bx / cluster.boids.length;
+              cy = by / cluster.boids.length;
+            }
+            drawBioPip(cx, cy, '163, 230, 53', '#A3E635', i * 2.1, 2.2);
+          });
+
+          state.ecology.jellies.forEach((jelly, i) => {
+            drawBioPip(jelly.x, jelly.y, '192, 132, 252', '#C084FC', i * 0.95, 2.1);
+          });
+        }
+
+        // Rare Cosmic Phenomena, EM Pulse Waves & Eccentric Comets
+        if (
+          showPhenomenaRef.current &&
+          state.phenomenaState.sectorKey === sector.key
+        ) {
+          // Expanding EM Pulse rings passing through radar space
+          for (const pulse of state.phenomenaState.emPulses) {
+            const ox = half + (pulse.originX - sx0) * scale;
+            const oy = half + (pulse.originY - sy0) * scale;
+            const pr = pulse.radius * scale;
+            if (pr > 1.5 && pr < maxR * 3.5) {
+              ctx.strokeStyle = `rgba(192, 132, 252, ${(0.18 + pulse.intensity * 0.42).toFixed(3)})`;
+              ctx.lineWidth = 1.25;
+              ctx.beginPath();
+              ctx.arc(ox, oy, pr, 0, Math.PI * 2);
+              ctx.stroke();
+            }
+          }
+
+          // Active Cosmic Phenomena markers
+          state.phenomenaState.activePhenomena.forEach((phen, idx) => {
+            const pos = getPhenomenonPosition(phen, sector, state.worldTime);
+            const worldDx = pos.x - sx0;
+            const worldDy = pos.y - sy0;
+            const worldDist = Math.hypot(worldDx, worldDy);
+            if (worldDist > BIO_RADAR_RANGE_UNITS * 1.1) return;
+
+            const dx = worldDx * scale;
+            const dy = worldDy * scale;
+            const accent = getPhenomenonAccentColor(phen.kind);
+            const pulse = 0.5 + 0.5 * Math.sin(state.worldTime * 3.6 + idx * 1.7);
+
+            if (dx * dx + dy * dy <= maxR * maxR) {
+              ctx.save();
+              ctx.translate(half + dx, half + dy);
+              ctx.strokeStyle = accent;
+              ctx.globalAlpha = 0.34 + pulse * 0.46;
+              ctx.lineWidth = 1.1;
+              ctx.beginPath();
+              ctx.arc(0, 0, 4.6 + pulse * 2.5, 0, Math.PI * 2);
+              ctx.stroke();
+
+              ctx.globalAlpha = 0.92;
+              ctx.rotate(Math.PI / 4);
+              ctx.fillStyle = accent;
+              ctx.fillRect(-2.4, -2.4, 4.8, 4.8);
+              ctx.restore();
+            } else {
+              const ang = Math.atan2(worldDy, worldDx);
+              const ex = half + Math.cos(ang) * (maxR - 0.8);
+              const ey = half + Math.sin(ang) * (maxR - 0.8);
+              ctx.save();
+              ctx.translate(ex, ey);
+              ctx.rotate(Math.PI / 4);
+              ctx.globalAlpha = 0.55 + pulse * 0.42;
+              ctx.fillStyle = accent;
+              ctx.fillRect(-2.2, -2.2, 4.4, 4.4);
+              ctx.restore();
+            }
+          });
+
+          // Live Eccentric Comets (cyan dot + anti-solar tail tick or edge pip)
+          state.phenomenaState.liveComets.forEach((comet, idx) => {
+            const worldDx = comet.x - sx0;
+            const worldDy = comet.y - sy0;
+            const dx = worldDx * scale;
+            const dy = worldDy * scale;
+            const pulse = 0.5 + 0.5 * Math.sin(state.worldTime * 4.1 + idx);
+
+            if (dx * dx + dy * dy <= maxR * maxR) {
+              const cx = half + dx;
+              const cy = half + dy;
+              const tailLen = 5.5 + comet.perihelionFactor * 7.5;
+              ctx.strokeStyle = 'rgba(56, 189, 248, 0.78)';
+              ctx.lineWidth = 1.3;
+              ctx.beginPath();
+              ctx.moveTo(cx, cy);
+              ctx.lineTo(
+                cx + comet.tailDirX * tailLen,
+                cy + comet.tailDirY * tailLen,
+              );
+              ctx.stroke();
+
+              ctx.fillStyle = '#E0F2FE';
+              ctx.beginPath();
+              ctx.arc(cx, cy, 2.2, 0, Math.PI * 2);
+              ctx.fill();
+            } else {
+              const ang = Math.atan2(worldDy, worldDx);
+              const ex = half + Math.cos(ang) * (maxR - 0.8);
+              const ey = half + Math.sin(ang) * (maxR - 0.8);
+              ctx.fillStyle = `rgba(56, 189, 248, ${(0.5 + pulse * 0.45).toFixed(3)})`;
+              ctx.beginPath();
+              ctx.arc(ex, ey, 2.1, 0, Math.PI * 2);
+              ctx.fill();
+            }
+          });
+        }
+
         // Active Navigation Waypoint (in-range blip or perimeter direction chevron)
         const wp = resolveWaypointTarget(
           sector,
           state.activeWaypoint,
           state.worldTime,
+          state.phenomenaState,
         );
         if (wp) {
           const dx = (wp.pos.x - sx0) * scale;
@@ -248,16 +474,90 @@ export const MinimapRadar: React.FC<MinimapRadarProps> = ({
         ctx.fill();
         ctx.restore();
 
+        // Bio-electric static OR Magnetar / Ion Storm Electromagnetic Radar Interference
+        const emAmp = state.phenomenaState.emInterferenceIntensity;
+        const staticAmp = Math.max(state.radarStaticIntensity, emAmp);
+        if (staticAmp > 0.02) {
+          const t = state.worldTime;
+          // Translucent violet-cyan EM signal distortion haze
+          ctx.fillStyle =
+            emAmp > state.radarStaticIntensity
+              ? `rgba(147, 51, 234, ${(emAmp * 0.22).toFixed(3)})`
+              : `rgba(167, 139, 250, ${(staticAmp * 0.16).toFixed(3)})`;
+          ctx.fillRect(0, 0, size, size);
+
+          // Flickering deterministic ghost blips during Magnetar / Ion Storm EM pulse scramble
+          if (emAmp > 0.08) {
+            const ghostTick = Math.floor(t * 11);
+            const ghostBase = state.phenomenaState.ghostSeed ^ (ghostTick * 2654435761);
+            const ghostCount = 4 + Math.floor(emAmp * 5);
+            for (let i = 0; i < ghostCount; i++) {
+              const h1 = Math.sin(ghostBase * 0.00017 + i * 17.31) * 0.5 + 0.5;
+              const h2 = Math.cos(ghostBase * 0.00023 + i * 29.73) * 0.5 + 0.5;
+              const ang = h1 * Math.PI * 2;
+              const rad = (0.18 + h2 * 0.76) * maxR;
+              const gx = half + Math.cos(ang) * rad;
+              const gy = half + Math.sin(ang) * rad;
+              const gAlpha = emAmp * (0.38 + (i % 3) * 0.18);
+
+              ctx.strokeStyle =
+                i % 2 === 0
+                  ? `rgba(192, 132, 252, ${gAlpha.toFixed(3)})`
+                  : `rgba(56, 189, 248, ${gAlpha.toFixed(3)})`;
+              ctx.lineWidth = 1.1;
+              ctx.beginPath();
+              ctx.arc(gx, gy, 2.5 + (i % 3) * 1.4, 0, Math.PI * 2);
+              ctx.stroke();
+
+              ctx.fillStyle =
+                i % 3 === 0
+                  ? `rgba(251, 191, 36, ${(gAlpha * 0.9).toFixed(3)})`
+                  : `rgba(232, 121, 249, ${(gAlpha * 0.9).toFixed(3)})`;
+              ctx.beginPath();
+              ctx.arc(gx, gy, 1.5, 0, Math.PI * 2);
+              ctx.fill();
+            }
+          }
+
+          // Deterministic horizontal static scanline tears
+          const bandCount = emAmp > 0.1 ? 14 : 10;
+          for (let i = 0; i < bandCount; i++) {
+            const hash = Math.sin(t * 53.7 + i * 19.3) * 0.5 + 0.5;
+            if (hash < 0.32) continue;
+            const by = (((t * 155 + i * 21.7) % size) + size) % size;
+            const bh = 1 + (i % 3);
+            ctx.fillStyle =
+              i % 2 === 0
+                ? `rgba(103, 232, 249, ${(staticAmp * 0.46 * hash).toFixed(3)})`
+                : `rgba(216, 180, 254, ${(staticAmp * 0.44 * hash).toFixed(3)})`;
+            ctx.fillRect(0, by, size, bh);
+          }
+
+          // Deterministic static speckle bursts
+          const speckCount = Math.floor((emAmp > 0.1 ? 38 : 24) * staticAmp);
+          ctx.fillStyle = `rgba(224, 242, 254, ${(staticAmp * 0.72).toFixed(3)})`;
+          for (let i = 0; i < speckCount; i++) {
+            const sx = (Math.sin(t * 91.3 + i * 12.9898) * 0.5 + 0.5) * size;
+            const sy = (Math.cos(t * 79.1 + i * 78.233) * 0.5 + 0.5) * size;
+            ctx.fillRect(sx, sy, 1.8, 1.8);
+          }
+        }
+
         ctx.restore();
 
         // Crisp outer circular border ring
         ctx.strokeStyle =
-          state.ship.thermalHeat > 0.35
-            ? 'rgba(249, 115, 22, 0.72)'
-            : state.ship.orbitSyncPlanetId
-              ? 'rgba(52, 211, 153, 0.55)'
-              : 'rgba(148, 163, 184, 0.34)';
-        ctx.lineWidth = 1.3;
+          emAmp > 0.14
+            ? `rgba(216, 180, 254, ${(0.62 + emAmp * 0.35).toFixed(3)})`
+            : state.radarStaticIntensity > 0.12
+              ? `rgba(192, 132, 252, ${(0.55 + state.radarStaticIntensity * 0.4).toFixed(3)})`
+              : state.ship.thermalHeat > 0.35 ||
+                  state.phenomenaState.flareShimmerIntensity > 0.25
+                ? 'rgba(249, 115, 22, 0.72)'
+                : state.ship.orbitSyncPlanetId
+                  ? 'rgba(52, 211, 153, 0.55)'
+                  : 'rgba(148, 163, 184, 0.34)';
+        ctx.lineWidth = emAmp > 0.14 ? 1.7 : 1.3;
         ctx.beginPath();
         ctx.arc(half, half, half - 1.2, 0, Math.PI * 2);
         ctx.stroke();
@@ -276,22 +576,34 @@ export const MinimapRadar: React.FC<MinimapRadarProps> = ({
   }, [getLiveState]);
 
   return (
-    <button
-      ref={wrapRef}
-      type="button"
-      onClick={(e) => {
-        e.stopPropagation();
-        onOpenSystemMap();
-      }}
-      onPointerDown={(e) => e.stopPropagation()}
-      aria-label="Minimap radar — tap to open System Map"
-      title="Open System Map"
-      className="fixed top-3.5 left-3.5 sm:top-4 sm:left-5 z-25 w-[104px] h-[104px] sm:w-[118px] sm:h-[118px] rounded-full overflow-hidden focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400 active:scale-[0.97] transition-transform cursor-pointer"
-    >
-      <canvas
-        ref={canvasRef}
-        className="absolute inset-0 block w-full h-full pointer-events-none"
-      />
-    </button>
+    <div className="fixed top-3.5 left-3.5 sm:top-4 sm:left-5 z-25 flex flex-col items-center gap-1.5 pointer-events-none">
+      <button
+        ref={wrapRef}
+        type="button"
+        onClick={(e) => {
+          e.stopPropagation();
+          onOpenSystemMap();
+        }}
+        onPointerDown={(e) => e.stopPropagation()}
+        aria-label="Minimap radar — tap to open System Map"
+        title="Open System Map"
+        className="pointer-events-auto relative w-[104px] h-[104px] sm:w-[118px] sm:h-[118px] rounded-full overflow-hidden focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400 active:scale-[0.97] transition-transform cursor-pointer"
+      >
+        <canvas
+          ref={canvasRef}
+          className="absolute inset-0 block w-full h-full pointer-events-none"
+        />
+      </button>
+
+      {emInterferenceActive && (
+        <div
+          role="status"
+          className="px-2 py-0.5 rounded border border-violet-400/65 bg-[#120924]/90 font-mono text-[9px] tracking-wider text-violet-200 flex items-center gap-1 whitespace-nowrap animate-pulse"
+        >
+          <Zap className="w-2.5 h-2.5 text-violet-300 shrink-0" />
+          EM INTERFERENCE
+        </div>
+      )}
+    </div>
   );
 };

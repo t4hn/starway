@@ -15,15 +15,23 @@ import {
 } from '../types/universe';
 import { getCurrentSector } from '../simulation/engine';
 import {
+  getHexVertices,
+  HEX_EDGE_DEFS,
+  SECTOR_HEX_RADIUS,
+} from '../simulation/hexMath';
+import {
+  formatBioSpeciesName,
+  formatPhenomenonKindName,
   formatPlanetCategory,
   formatRegionLabel,
   formatSectorKindLabel,
   formatStarClassification,
   getAsteroidTransform,
   getMoonPosition,
+  getPhenomenonAccentColor,
+  getPhenomenonPosition,
   getPlanetPosition,
   getStarPosition,
-  HALF_SECTOR,
   resolveWaypointTarget,
 } from '../simulation/worldGen';
 
@@ -31,6 +39,8 @@ export interface SystemMapModalProps {
   isOpen: boolean;
   getLiveState: () => UniverseState;
   activeWaypoint: NavigationWaypoint | null;
+  showBioSignatures?: boolean;
+  showPhenomena?: boolean;
   onClose: () => void;
   onSetWaypoint: (waypoint: NavigationWaypoint | null) => void;
 }
@@ -43,7 +53,7 @@ interface TargetEntry {
   color: string;
 }
 
-const MIN_ZOOM = 0.014;
+const MIN_ZOOM = 0.011;
 const MAX_ZOOM = 0.24;
 
 function clamp(v: number, min: number, max: number): number {
@@ -58,11 +68,17 @@ export const SystemMapModal: React.FC<SystemMapModalProps> = ({
   isOpen,
   getLiveState,
   activeWaypoint,
+  showBioSignatures = true,
+  showPhenomena = true,
   onClose,
   onSetWaypoint,
 }) => {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const canvasWrapRef = useRef<HTMLDivElement | null>(null);
+  const showBioRef = useRef<boolean>(showBioSignatures);
+  showBioRef.current = showBioSignatures;
+  const showPhenRef = useRef<boolean>(showPhenomena);
+  showPhenRef.current = showPhenomena;
 
   // Camera state in ref for smooth 60fps live orbital rendering & pan/zoom
   const camRef = useRef({
@@ -108,10 +124,37 @@ export const SystemMapModal: React.FC<SystemMapModalProps> = ({
   const initialState = isOpen ? getLiveState() : null;
   const sector = initialState ? getCurrentSector(initialState) : null;
 
-  // Build manifest of all selectable bodies in the current sector
+  // Build manifest of all selectable bodies, phenomena, and comets in the current sector
+  const activePhenomenaList =
+    initialState && sector && initialState.phenomenaState.sectorKey === sector.key
+      ? initialState.phenomenaState.activePhenomena
+      : (sector?.phenomena ?? []);
+  const activeCometsList =
+    initialState && sector && initialState.phenomenaState.sectorKey === sector.key
+      ? initialState.phenomenaState.activeComets
+      : (sector?.comets ?? []);
+
   const targetManifest = useMemo<TargetEntry[]>(() => {
     if (!sector) return [];
     const list: TargetEntry[] = [];
+    for (const phen of activePhenomenaList) {
+      list.push({
+        kind: 'PHENOMENON',
+        id: phen.id,
+        label: phen.name,
+        sublabel: formatPhenomenonKindName(phen.kind),
+        color: getPhenomenonAccentColor(phen.kind),
+      });
+    }
+    for (const comet of activeCometsList) {
+      list.push({
+        kind: 'COMET',
+        id: comet.id,
+        label: comet.name,
+        sublabel: 'Eccentric Comet · Chase Target',
+        color: comet.ionColor,
+      });
+    }
     for (const star of sector.stars) {
       list.push({
         kind: 'STAR',
@@ -155,11 +198,11 @@ export const SystemMapModal: React.FC<SystemMapModalProps> = ({
       });
     }
     return list;
-  }, [sector]);
+  }, [sector, activePhenomenaList, activeCometsList]);
 
   const computeFitZoom = useCallback((w: number, h: number) => {
     const minDim = Math.max(180, Math.min(w, h));
-    return clamp((minDim - 36) / (HALF_SECTOR * 2), MIN_ZOOM, 0.06);
+    return clamp((minDim - 44) / (SECTOR_HEX_RADIUS * 2), MIN_ZOOM, 0.055);
   }, []);
 
   const fitSector = useCallback(() => {
@@ -326,21 +369,42 @@ export const SystemMapModal: React.FC<SystemMapModalProps> = ({
           const toScreenX = (wx: number) => w * 0.5 + (wx - cam.cx) * z;
           const toScreenY = (wy: number) => h * 0.5 + (wy - cam.cy) * z;
 
-          // 20,000 x 20,000 sector boundary box & 2,500 u schematic grid
-          const bx1 = toScreenX(-HALF_SECTOR);
-          const by1 = toScreenY(-HALF_SECTOR);
-          const boxSize = HALF_SECTOR * 2 * z;
+          // Flat-top hexagonal sector perimeter & clipped 2,500 u schematic grid
+          const hexRadius = state.sectorHexRadius;
+          const hexVerts = getHexVertices(hexRadius);
+          const buildHexPath = () => {
+            ctx.beginPath();
+            for (let i = 0; i < hexVerts.length; i++) {
+              const vx = toScreenX(hexVerts[i].x);
+              const vy = toScreenY(hexVerts[i].y);
+              if (i === 0) ctx.moveTo(vx, vy);
+              else ctx.lineTo(vx, vy);
+            }
+            ctx.closePath();
+          };
+
+          // Subtle interior playspace tint & clipped coordinate grid
+          ctx.save();
+          buildHexPath();
+          ctx.fillStyle = 'rgba(11, 22, 44, 0.32)';
+          ctx.fill();
+          ctx.clip();
+
+          const bx1 = toScreenX(-hexRadius);
+          const bx2 = toScreenX(hexRadius);
+          const by1 = toScreenY(-hexRadius);
+          const by2 = toScreenY(hexRadius);
 
           ctx.strokeStyle = 'rgba(148, 163, 184, 0.08)';
           ctx.lineWidth = 1;
           ctx.beginPath();
-          for (let g = -7500; g <= 7500; g += 2500) {
+          for (let g = -12500; g <= 12500; g += 2500) {
             const gx = toScreenX(g);
             const gy = toScreenY(g);
             ctx.moveTo(gx, by1);
-            ctx.lineTo(gx, by1 + boxSize);
+            ctx.lineTo(gx, by2);
             ctx.moveTo(bx1, gy);
-            ctx.lineTo(bx1 + boxSize, gy);
+            ctx.lineTo(bx2, gy);
           }
           ctx.stroke();
 
@@ -348,17 +412,32 @@ export const SystemMapModal: React.FC<SystemMapModalProps> = ({
           ctx.strokeStyle = 'rgba(148, 163, 184, 0.14)';
           ctx.beginPath();
           ctx.moveTo(toScreenX(0), by1);
-          ctx.lineTo(toScreenX(0), by1 + boxSize);
+          ctx.lineTo(toScreenX(0), by2);
           ctx.moveTo(bx1, toScreenY(0));
-          ctx.lineTo(bx1 + boxSize, toScreenY(0));
+          ctx.lineTo(bx2, toScreenY(0));
           ctx.stroke();
+          ctx.restore();
 
-          // Sector perimeter frame
+          // Hexagonal sector perimeter frame
           ctx.save();
+          buildHexPath();
           ctx.setLineDash([6, 6]);
-          ctx.strokeStyle = 'rgba(56, 189, 248, 0.36)';
-          ctx.lineWidth = 1.2;
-          ctx.strokeRect(bx1, by1, boxSize, boxSize);
+          ctx.strokeStyle = 'rgba(56, 189, 248, 0.42)';
+          ctx.lineWidth = 1.3;
+          ctx.stroke();
+          ctx.restore();
+
+          // Subtle 6-edge directional callouts outside hex walls
+          ctx.save();
+          ctx.font = '600 9px "IBM Plex Mono", monospace';
+          ctx.fillStyle = 'rgba(148, 163, 184, 0.55)';
+          ctx.textAlign = 'center';
+          ctx.textBaseline = 'middle';
+          for (const edge of HEX_EDGE_DEFS) {
+            const mx = toScreenX(edge.nx * state.sectorApothem) + edge.nx * 12;
+            const my = toScreenY(edge.ny * state.sectorApothem) + edge.ny * 12;
+            ctx.fillText(edge.dir, mx, my);
+          }
           ctx.restore();
 
           const originX = toScreenX(0);
@@ -413,6 +492,7 @@ export const SystemMapModal: React.FC<SystemMapModalProps> = ({
             curSector,
             state.activeWaypoint,
             state.worldTime,
+            state.phenomenaState,
           );
           const shipSx = toScreenX(state.ship.x);
           const shipSy = toScreenY(state.ship.y);
@@ -582,6 +662,276 @@ export const SystemMapModal: React.FC<SystemMapModalProps> = ({
             ctx.fillText(poi.name, px, py + pr + 6);
           }
 
+          // Rare Cosmic Phenomena & Eccentric Comets Schematic Overlays
+          if (
+            showPhenRef.current &&
+            state.phenomenaState.sectorKey === curSector.key
+          ) {
+            // Expanding EM Pulse waves in schematic space
+            for (const pulse of state.phenomenaState.emPulses) {
+              const ox = toScreenX(pulse.originX);
+              const oy = toScreenY(pulse.originY);
+              const pr = pulse.radius * z;
+              if (pr > 4) {
+                ctx.save();
+                ctx.setLineDash([4, 5]);
+                ctx.strokeStyle = `rgba(192, 132, 252, ${(0.16 + pulse.intensity * 0.44).toFixed(3)})`;
+                ctx.lineWidth = 1.4;
+                ctx.beginPath();
+                ctx.arc(ox, oy, pr, 0, Math.PI * 2);
+                ctx.stroke();
+                ctx.restore();
+              }
+            }
+
+            // Active Cosmic Phenomena
+            for (const phen of state.phenomenaState.activePhenomena) {
+              const pos = getPhenomenonPosition(phen, curSector, state.worldTime);
+              const px = toScreenX(pos.x);
+              const py = toScreenY(pos.y);
+              const accent = getPhenomenonAccentColor(phen.kind);
+              const outerR = Math.max(10, phen.outerRadius * z);
+              const innerR = Math.max(4, phen.innerRadius * z);
+              const isWp =
+                state.activeWaypoint?.targetKind === 'PHENOMENON' &&
+                state.activeWaypoint.targetId === phen.id;
+
+              ctx.save();
+              if (phen.kind === 'SUPERNOVA_REMNANT') {
+                ctx.strokeStyle = 'rgba(232, 121, 249, 0.55)';
+                ctx.lineWidth = 1.5;
+                ctx.setLineDash([5, 4]);
+                ctx.beginPath();
+                ctx.arc(px, py, outerR, 0, Math.PI * 2);
+                ctx.stroke();
+
+                ctx.strokeStyle = 'rgba(56, 189, 248, 0.5)';
+                ctx.lineWidth = 1.1;
+                ctx.beginPath();
+                ctx.arc(px, py, outerR * 0.68, 0, Math.PI * 2);
+                ctx.stroke();
+                ctx.setLineDash([]);
+
+                ctx.fillStyle = '#F0F9FF';
+                ctx.beginPath();
+                ctx.arc(px, py, 3.2, 0, Math.PI * 2);
+                ctx.fill();
+              } else if (phen.kind === 'PROTO_PLANETARY_DISK') {
+                const midR = (innerR + outerR) * 0.5;
+                ctx.strokeStyle = 'rgba(245, 158, 11, 0.28)';
+                ctx.lineWidth = Math.max(3, outerR - innerR);
+                ctx.beginPath();
+                ctx.arc(px, py, midR, 0, Math.PI * 2);
+                ctx.stroke();
+
+                ctx.setLineDash([4, 4]);
+                ctx.strokeStyle = 'rgba(253, 230, 138, 0.6)';
+                ctx.lineWidth = 1.1;
+                ctx.beginPath();
+                ctx.arc(px, py, outerR, 0, Math.PI * 2);
+                ctx.stroke();
+                ctx.setLineDash([]);
+              } else {
+                // Magnetar / Ion Storm
+                const pulse = 0.5 + 0.5 * Math.sin(state.worldTime * 3.4);
+                ctx.strokeStyle = 'rgba(192, 132, 252, 0.52)';
+                ctx.lineWidth = 1.3;
+                ctx.setLineDash([3, 3]);
+                ctx.beginPath();
+                ctx.arc(px, py, Math.max(9, outerR * 0.85), 0, Math.PI * 2);
+                ctx.stroke();
+                ctx.setLineDash([]);
+
+                ctx.fillStyle = accent;
+                ctx.translate(px, py);
+                ctx.rotate(Math.PI / 4);
+                const s = 4.2 + pulse * 1.2;
+                ctx.fillRect(-s * 0.5, -s * 0.5, s, s);
+              }
+              ctx.restore();
+
+              if (isWp) {
+                ctx.strokeStyle = '#34D399';
+                ctx.lineWidth = 2;
+                ctx.beginPath();
+                ctx.arc(px, py, Math.max(12, Math.min(26, outerR * 0.55)), 0, Math.PI * 2);
+                ctx.stroke();
+              }
+
+              ctx.fillStyle = isWp ? '#6EE7B7' : accent;
+              ctx.fillText(
+                formatPhenomenonKindName(phen.kind),
+                px,
+                py + Math.min(22, Math.max(10, outerR * 0.38)) + 5,
+              );
+            }
+
+            // Eccentric Comets & Elongated Elliptical Trajectories
+            const focusPos =
+              curSector.stars.length === 1
+                ? getStarPosition(curSector.stars[0], state.worldTime)
+                : { x: 0, y: 0 };
+
+            for (const comet of state.phenomenaState.liveComets) {
+              const d = comet.data;
+              const a = d.semiMajorAxis;
+              const b = a * Math.sqrt(Math.max(0.05, 1 - d.eccentricity * d.eccentricity));
+              const centerWx = focusPos.x - a * d.eccentricity * Math.cos(d.periapsisAngle);
+              const centerWy = focusPos.y - a * d.eccentricity * Math.sin(d.periapsisAngle);
+
+              // Elliptical orbital track
+              ctx.save();
+              ctx.translate(toScreenX(centerWx), toScreenY(centerWy));
+              ctx.rotate(d.periapsisAngle);
+              ctx.setLineDash([4, 4]);
+              ctx.strokeStyle = 'rgba(56, 189, 248, 0.34)';
+              ctx.lineWidth = 1.1;
+              ctx.beginPath();
+              ctx.ellipse(0, 0, a * z, b * z, 0, 0, Math.PI * 2);
+              ctx.stroke();
+              ctx.restore();
+
+              const cx = toScreenX(comet.x);
+              const cy = toScreenY(comet.y);
+              const isWp =
+                state.activeWaypoint?.targetKind === 'COMET' &&
+                state.activeWaypoint.targetId === d.id;
+
+              // Anti-solar schematic ion tail
+              const tailPx = 12 + comet.perihelionFactor * 16;
+              const tailGrad = ctx.createLinearGradient(
+                cx,
+                cy,
+                cx + comet.tailDirX * tailPx,
+                cy + comet.tailDirY * tailPx,
+              );
+              tailGrad.addColorStop(0, 'rgba(186, 230, 253, 0.92)');
+              tailGrad.addColorStop(0.55, 'rgba(56, 189, 248, 0.55)');
+              tailGrad.addColorStop(1, 'rgba(56, 189, 248, 0)');
+              ctx.strokeStyle = tailGrad;
+              ctx.lineWidth = 2.4;
+              ctx.beginPath();
+              ctx.moveTo(cx, cy);
+              ctx.lineTo(
+                cx + comet.tailDirX * tailPx,
+                cy + comet.tailDirY * tailPx,
+              );
+              ctx.stroke();
+
+              // Bright icy comet head
+              ctx.fillStyle = '#E0F2FE';
+              ctx.beginPath();
+              ctx.arc(cx, cy, 3.6, 0, Math.PI * 2);
+              ctx.fill();
+
+              if (isWp) {
+                ctx.strokeStyle = '#34D399';
+                ctx.lineWidth = 2;
+                ctx.beginPath();
+                ctx.arc(cx, cy, 9, 0, Math.PI * 2);
+                ctx.stroke();
+              }
+
+              ctx.fillStyle = isWp ? '#6EE7B7' : '#7DD3FC';
+              ctx.fillText(d.name, cx, cy + 8);
+            }
+          }
+
+          // Live Spaceborne Life Bio-Signatures (subtle pulsing organic pips across the sector)
+          if (showBioRef.current && state.ecology.sectorKey === curSector.key) {
+            const sightedSet = new Set(curSector.sightedSpecies);
+            const drawSystemBioPip = (
+              wx: number,
+              wy: number,
+              rgb: string,
+              hex: string,
+              phaseOffset: number,
+              baseR: number,
+              speciesLabel: string | null,
+            ) => {
+              const bx = toScreenX(wx);
+              const by = toScreenY(wy);
+              if (bx < -24 || bx > w + 24 || by < -24 || by > h + 24) {
+                return;
+              }
+              const pulse =
+                0.5 + 0.5 * Math.sin(state.worldTime * 3.1 + phaseOffset);
+              const haloR = baseR + 3.2 + pulse * 4.2;
+
+              ctx.strokeStyle = `rgba(${rgb}, ${(0.24 + pulse * 0.44).toFixed(3)})`;
+              ctx.lineWidth = 1.25;
+              ctx.beginPath();
+              ctx.arc(bx, by, haloR, 0, Math.PI * 2);
+              ctx.stroke();
+
+              ctx.fillStyle = hex;
+              ctx.beginPath();
+              ctx.arc(bx, by, baseR, 0, Math.PI * 2);
+              ctx.fill();
+
+              if (speciesLabel) {
+                ctx.fillStyle = `rgba(${rgb}, 0.85)`;
+                ctx.fillText(speciesLabel, bx, by + baseR + 6);
+              }
+            };
+
+            state.ecology.leviathans.forEach((lev, i) => {
+              drawSystemBioPip(
+                lev.x,
+                lev.y,
+                '45, 212, 191',
+                '#2DD4BF',
+                i * 1.4,
+                3.4,
+                i === 0 && sightedSet.has('VOID_LEVIATHAN')
+                  ? formatBioSpeciesName('VOID_LEVIATHAN')
+                  : null,
+              );
+            });
+
+            state.ecology.mantas.forEach((manta, i) => {
+              drawSystemBioPip(
+                manta.x,
+                manta.y,
+                '251, 191, 36',
+                '#FBBF24',
+                i * 1.1,
+                2.6,
+                i === 0 && sightedSet.has('CORONA_MANTA')
+                  ? formatBioSpeciesName('CORONA_MANTA')
+                  : null,
+              );
+            });
+
+            state.ecology.swarmerClusters.forEach((cluster, i) => {
+              drawSystemBioPip(
+                cluster.nestX,
+                cluster.nestY,
+                '163, 230, 53',
+                '#A3E635',
+                i * 2.1,
+                3.0,
+                i === 0 && sightedSet.has('ASTEROID_SWARMER')
+                  ? formatBioSpeciesName('ASTEROID_SWARMER')
+                  : null,
+              );
+            });
+
+            state.ecology.jellies.forEach((jelly, i) => {
+              drawSystemBioPip(
+                jelly.x,
+                jelly.y,
+                '192, 132, 252',
+                '#C084FC',
+                i * 0.95,
+                2.8,
+                i === 0 && sightedSet.has('AETHER_JELLY')
+                  ? formatBioSpeciesName('AETHER_JELLY')
+                  : null,
+              );
+            });
+          }
+
           // Player Ship position & heading chevron
           ctx.save();
           ctx.translate(shipSx, shipSy);
@@ -716,6 +1066,38 @@ export const SystemMapModal: React.FC<SystemMapModalProps> = ({
       }
     }
 
+    // Active Cosmic Phenomena & Eccentric Comets (high priority for chasing passing comets)
+    if (showPhenRef.current && state.phenomenaState.sectorKey === curSector.key) {
+      for (const phen of state.phenomenaState.activePhenomena) {
+        const pos = getPhenomenonPosition(phen, curSector, state.worldTime);
+        const d = Math.hypot(toScreenX(pos.x) - tapX, toScreenY(pos.y) - tapY);
+        if (d < bestDist) {
+          bestDist = d;
+          bestTarget = {
+            kind: 'PHENOMENON',
+            id: phen.id,
+            label: phen.name,
+            sublabel: formatPhenomenonKindName(phen.kind),
+            color: getPhenomenonAccentColor(phen.kind),
+          };
+        }
+      }
+
+      for (const comet of state.phenomenaState.liveComets) {
+        const d = Math.hypot(toScreenX(comet.x) - tapX, toScreenY(comet.y) - tapY);
+        if (d < Math.max(bestDist, 26)) {
+          bestDist = d;
+          bestTarget = {
+            kind: 'COMET',
+            id: comet.data.id,
+            label: comet.data.name,
+            sublabel: 'Eccentric Comet · Chase Target',
+            color: comet.data.ionColor,
+          };
+        }
+      }
+    }
+
     if (bestTarget) {
       toggleTargetWaypoint(bestTarget);
     }
@@ -773,8 +1155,8 @@ export const SystemMapModal: React.FC<SystemMapModalProps> = ({
     }
     if (drag.moved) {
       const cam = camRef.current;
-      cam.cx = clamp(drag.startCx - dx / cam.zoom, -HALF_SECTOR, HALF_SECTOR);
-      cam.cy = clamp(drag.startCy - dy / cam.zoom, -HALF_SECTOR, HALF_SECTOR);
+      cam.cx = clamp(drag.startCx - dx / cam.zoom, -SECTOR_HEX_RADIUS, SECTOR_HEX_RADIUS);
+      cam.cy = clamp(drag.startCy - dy / cam.zoom, -SECTOR_HEX_RADIUS, SECTOR_HEX_RADIUS);
     }
   };
 
@@ -857,7 +1239,7 @@ export const SystemMapModal: React.FC<SystemMapModalProps> = ({
 
             {/* Top-left scale hint */}
             <div className="pointer-events-none absolute top-3 left-3 font-mono text-[10px] text-slate-400/90 bg-[#070E1C]/80 border border-slate-800/80 px-2.5 py-1 rounded-md">
-              20,000 × 20,000 u · Tap body to lock waypoint
+              Hex R 14,000 u · Tap body to lock waypoint
             </div>
 
             {/* Bottom-right Map Controls */}
@@ -959,8 +1341,12 @@ export const SystemMapModal: React.FC<SystemMapModalProps> = ({
                     >
                       <div className="flex items-center gap-2 min-w-0">
                         <span
-                          className={`rounded-full shrink-0 ${
-                            entry.kind === 'MOON' ? 'w-2 h-2' : 'w-2.5 h-2.5'
+                          className={`shrink-0 ${
+                            entry.kind === 'PHENOMENON' || entry.kind === 'POI'
+                              ? 'w-2.5 h-2.5 rounded-xs rotate-45'
+                              : entry.kind === 'MOON'
+                                ? 'w-2 h-2 rounded-full'
+                                : 'w-2.5 h-2.5 rounded-full'
                           }`}
                           style={{ backgroundColor: entry.color }}
                         />
