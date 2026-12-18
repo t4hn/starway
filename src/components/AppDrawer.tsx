@@ -23,7 +23,6 @@ import {
   Upload,
   Volume2,
   VolumeX,
-  Wrench,
   X,
 } from 'lucide-react';
 import {
@@ -31,12 +30,16 @@ import {
   JoystickSide,
   NavigationWaypoint,
   RadarSettings,
+  UiThemeId,
   UniverseState,
   WaypointTargetKind,
 } from '../types/universe';
 import { getCurrentSector } from '../simulation/engine';
+import { getShipCargoCapacity } from '../simulation/inventory';
+import { getLogbookProgressStats } from '../simulation/logbook';
 import { getActiveOwnedShip } from '../simulation/ships';
 import { CURRENT_SAVE_VERSION } from '../simulation/storage';
+import { UI_THEMES } from '../simulation/themes';
 import {
   detectGalaxyPreset,
   formatBioSpeciesHabitat,
@@ -92,28 +95,36 @@ export interface AppDrawerProps {
   showGridGuides: boolean;
   showOrbitalPaths: boolean;
   showEdgeIndicators: boolean;
+  showOrbitSyncIndicator: boolean;
+  uiTheme: UiThemeId;
   muted: boolean;
   lastSavedAt: number | null;
+  unscannedInRangeCount?: number;
   onClose: () => void;
   onOpenStarChart: () => void;
   onOpenSystemMap: () => void;
+  onOpenScanner: () => void;
+  onOpenLogbook: () => void;
+  onOpenCargo: () => void;
   onSetWaypoint: (waypoint: NavigationWaypoint | null) => void;
   onSetHomeBase: (gridX: number, gridY: number, stationName?: string) => void;
   onRenameHomeBase: (stationName: string) => void;
   onUndock: () => void;
-  onOpenShipyard: () => void;
   onChangeJoystickSide: (side: JoystickSide) => void;
+  onChangeUiTheme: (themeId: UiThemeId) => void;
   onToggleMinimap: () => void;
   onToggleRadarFilter: (key: RadarFilterKey) => void;
   onToggleGridGuides: () => void;
   onToggleOrbitalPaths: () => void;
   onToggleEdgeIndicators: () => void;
+  onToggleOrbitSyncIndicator: () => void;
   onToggleMute: () => void;
   onExportSave: () => void;
   onImportSave: (jsonText: string) => { ok: boolean; error?: string };
   onOpenNewGalaxyModal: () => void;
   onDebugSpawnBioNearShip: () => void;
   onDebugSpawnPhenomenaNearShip: () => void;
+  onDebugLoadSampleCargo: () => void;
   onOfflineSubsystemTap: (subsystemName: string) => void;
 }
 
@@ -135,9 +146,6 @@ function formatLastSavedLabel(savedAt: number | null, nowMs: number): string {
 
 const OFFLINE_TILES = [
   { id: 'comms', label: 'Comms', icon: Radio },
-  { id: 'cargo', label: 'Cargo', icon: Package },
-  { id: 'scanner', label: 'Scanner', icon: Radar },
-  { id: 'logbook', label: 'Logbook', icon: BookOpen },
 ] as const;
 
 const MODIFIER_BADGE_ITEMS: readonly {
@@ -166,9 +174,9 @@ const GalaxyModifierBadges: React.FC<{ config: GalaxyConfig }> = ({
         const isBoosted = val > 1.005;
 
         const badgeClass = isNone
-          ? 'border-slate-700/80 bg-[#0A101E] text-slate-400'
+          ? 'border-slate-700/80 bg-ui-band text-slate-400'
           : isDefault
-            ? 'border-slate-800/90 bg-[#0B1528]/80 text-slate-300'
+            ? 'border-slate-800/90 bg-ui-card/80 text-slate-300'
             : isBoosted
               ? 'border-sky-500/40 bg-sky-950/35 text-sky-200'
               : 'border-amber-500/35 bg-amber-950/25 text-amber-200';
@@ -197,28 +205,36 @@ export const AppDrawer: React.FC<AppDrawerProps> = ({
   showGridGuides,
   showOrbitalPaths,
   showEdgeIndicators,
+  showOrbitSyncIndicator,
+  uiTheme,
   muted,
   lastSavedAt,
+  unscannedInRangeCount = 0,
   onClose,
   onOpenStarChart,
   onOpenSystemMap,
+  onOpenScanner,
+  onOpenLogbook,
+  onOpenCargo,
   onSetWaypoint,
   onSetHomeBase,
   onRenameHomeBase,
   onUndock,
-  onOpenShipyard,
   onChangeJoystickSide,
+  onChangeUiTheme,
   onToggleMinimap,
   onToggleRadarFilter,
   onToggleGridGuides,
   onToggleOrbitalPaths,
   onToggleEdgeIndicators,
+  onToggleOrbitSyncIndicator,
   onToggleMute,
   onExportSave,
   onImportSave,
   onOpenNewGalaxyModal,
   onDebugSpawnBioNearShip,
   onDebugSpawnPhenomenaNearShip,
+  onDebugLoadSampleCargo,
   onOfflineSubsystemTap,
 }) => {
   const [view, setView] = useState<DrawerView>('HOME');
@@ -231,6 +247,11 @@ export const AppDrawer: React.FC<AppDrawerProps> = ({
   } | null>(null);
   const [nowTick, setNowTick] = useState<number>(() => Date.now());
   const importInputRef = useRef<HTMLInputElement | null>(null);
+  const receivedPointerDownWhileOpenRef = useRef<boolean>(false);
+
+  useEffect(() => {
+    receivedPointerDownWhileOpenRef.current = false;
+  }, [isOpen]);
 
   useEffect(() => {
     if (!isOpen) {
@@ -284,6 +305,9 @@ export const AppDrawer: React.FC<AppDrawerProps> = ({
     if (val === 'VISITED') visitedCount++;
   }
   const totalMoons = sector.planets.reduce((sum, p) => sum + p.moons.length, 0);
+  const logbookStats = getLogbookProgressStats(state.logbook);
+  const maxCargoSlots = getShipCargoCapacity(activeOwnedShip);
+  const usedCargoSlots = activeOwnedShip.cargo.length;
 
   const handleImportFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -339,22 +363,61 @@ export const AppDrawer: React.FC<AppDrawerProps> = ({
     }
   };
 
+  const isFullScreenApp = view !== 'HOME';
+
   return (
     <div
       role="dialog"
       aria-modal="true"
       aria-label="Ship OS App Drawer"
-      className="fixed inset-0 z-35 flex items-end sm:items-center justify-center bg-[#03060E]/65 backdrop-blur-[2px] p-0 sm:p-4"
+      className={`fixed inset-0 z-35 flex ${
+        isFullScreenApp
+          ? 'bg-ui-base'
+          : 'items-end sm:items-center justify-center bg-ui-inset/65 backdrop-blur-[2px] p-0 sm:p-4'
+      }`}
+      onPointerDownCapture={() => {
+        receivedPointerDownWhileOpenRef.current = true;
+      }}
+      onTouchStartCapture={() => {
+        receivedPointerDownWhileOpenRef.current = true;
+      }}
+      onClickCapture={(e) => {
+        // Ignore orphan synthetic clicks from the underlying HUD trigger tap/swipe
+        // while allowing keyboard activation (e.detail === 0) and any genuine tap
+        // that started inside the open drawer.
+        if (e.detail > 0 && !receivedPointerDownWhileOpenRef.current) {
+          e.preventDefault();
+          e.stopPropagation();
+        }
+      }}
       onClick={(e) => {
-        if (e.target === e.currentTarget) onClose();
+        if (!isFullScreenApp && e.target === e.currentTarget) onClose();
       }}
     >
-      <div className="w-full max-w-lg rounded-t-3xl sm:rounded-2xl border-t sm:border border-slate-700/70 bg-[#080F1E]/90 backdrop-blur-xl text-slate-100 shadow-2xl overflow-hidden flex flex-col max-h-[88dvh]">
+      <div
+        className={
+          isFullScreenApp
+            ? 'w-full h-[100dvh] bg-ui-base text-slate-100 overflow-hidden flex flex-col'
+            : 'w-full max-w-lg rounded-t-3xl sm:rounded-2xl border-t sm:border border-slate-700/70 bg-ui-header/90 backdrop-blur-xl text-slate-100 shadow-2xl overflow-hidden flex flex-col max-h-[88dvh]'
+        }
+      >
         {/* Top drag pill + header bar */}
-        <div className="pt-2.5 pb-3 px-5 border-b border-slate-800/80 shrink-0">
-          <div className="w-10 h-1 rounded-full bg-slate-600/60 mx-auto mb-3 sm:hidden" />
+        <div
+          className={
+            isFullScreenApp
+              ? 'pt-[max(0.85rem,env(safe-area-inset-top,14px))] pb-3.5 px-4 sm:px-6 border-b border-slate-800/90 bg-ui-header/95 shrink-0'
+              : 'pt-2.5 pb-3 px-5 border-b border-slate-800/80 shrink-0'
+          }
+        >
+          {!isFullScreenApp && (
+            <div className="w-10 h-1 rounded-full bg-slate-600/60 mx-auto mb-3 sm:hidden" />
+          )}
 
-          <div className="flex items-center justify-between gap-3">
+          <div
+            className={`flex items-center justify-between gap-3 ${
+              isFullScreenApp ? 'w-full max-w-3xl mx-auto' : ''
+            }`}
+          >
             <div className="flex items-center gap-2 min-w-0">
               {view !== 'HOME' && (
                 <button
@@ -381,7 +444,7 @@ export const AppDrawer: React.FC<AppDrawerProps> = ({
               type="button"
               onClick={onClose}
               aria-label="Close Ship OS drawer"
-              className="w-9 h-9 rounded-lg border border-slate-800/90 bg-[#0D172B]/80 hover:bg-[#162542] text-slate-300 hover:text-white flex items-center justify-center transition-colors cursor-pointer shrink-0"
+              className="w-9 h-9 rounded-lg border border-slate-800/90 bg-ui-control/80 hover:bg-ui-hover text-slate-300 hover:text-white flex items-center justify-center transition-colors cursor-pointer shrink-0"
             >
               <X className="w-4 h-4" />
             </button>
@@ -389,7 +452,20 @@ export const AppDrawer: React.FC<AppDrawerProps> = ({
         </div>
 
         {/* Drawer Body */}
-        <div className="overflow-y-auto touch-pan-y px-5 py-5 space-y-5 pb-[max(1.5rem,env(safe-area-inset-bottom,24px))]">
+        <div
+          className={
+            isFullScreenApp
+              ? 'flex-1 min-h-0 overflow-y-auto touch-pan-y px-4 sm:px-6 py-5 pb-[max(2rem,env(safe-area-inset-bottom,32px))]'
+              : 'overflow-y-auto touch-pan-y px-5 py-5 pb-[max(1.5rem,env(safe-area-inset-bottom,24px))]'
+          }
+        >
+          <div
+            className={
+              isFullScreenApp
+                ? 'w-full max-w-3xl mx-auto space-y-5'
+                : 'space-y-5'
+            }
+          >
           {view === 'HOME' && (
             <>
               {/* Docked Status Banner when moored at Frontier Outpost */}
@@ -419,7 +495,7 @@ export const AppDrawer: React.FC<AppDrawerProps> = ({
               )}
 
               {/* Top Telemetry Card */}
-              <div className="rounded-xl border border-slate-800/90 bg-[#0B1528]/85 p-4">
+              <div className="rounded-xl border border-slate-800/90 bg-ui-card/85 p-4">
                 <div className="flex items-baseline justify-between gap-3">
                   <div className="min-w-0">
                     <div className="font-mono text-xs text-sky-400 tabular-nums">
@@ -469,7 +545,7 @@ export const AppDrawer: React.FC<AppDrawerProps> = ({
                   onClick={onOpenStarChart}
                   className="group flex flex-col items-center gap-2 focus-visible:outline-none cursor-pointer"
                 >
-                  <div className="w-full aspect-square rounded-2xl border border-sky-500/40 bg-[#0E203C] group-hover:bg-[#132B4F] group-active:scale-95 transition-all duration-150 flex items-center justify-center group-focus-visible:ring-2 group-focus-visible:ring-sky-400">
+                  <div className="w-full aspect-square rounded-2xl border border-sky-500/40 bg-ui-accent-bg group-hover:bg-ui-accent-hover group-active:scale-95 transition-all duration-150 flex items-center justify-center group-focus-visible:ring-2 group-focus-visible:ring-sky-400">
                     <MapIcon className="w-6 h-6 text-sky-300" />
                   </div>
                   <span className="font-display text-[11px] sm:text-xs font-medium text-slate-200 text-center leading-tight whitespace-nowrap">
@@ -511,7 +587,7 @@ export const AppDrawer: React.FC<AppDrawerProps> = ({
                   onClick={() => setView('OPTIONS')}
                   className="group flex flex-col items-center gap-2 focus-visible:outline-none cursor-pointer"
                 >
-                  <div className="w-full aspect-square rounded-2xl border border-slate-700/80 bg-[#111C33] group-hover:bg-[#182745] group-active:scale-95 transition-all duration-150 flex items-center justify-center group-focus-visible:ring-2 group-focus-visible:ring-sky-400">
+                  <div className="w-full aspect-square rounded-2xl border border-slate-700/80 bg-ui-control group-hover:bg-ui-hover group-active:scale-95 transition-all duration-150 flex items-center justify-center group-focus-visible:ring-2 group-focus-visible:ring-sky-400">
                     <Sliders className="w-6 h-6 text-slate-200" />
                   </div>
                   <span className="font-display text-[11px] sm:text-xs font-medium text-slate-200 text-center leading-tight whitespace-nowrap">
@@ -519,49 +595,60 @@ export const AppDrawer: React.FC<AppDrawerProps> = ({
                   </span>
                 </button>
 
-                {/* Active Tile 5: Shipyard (Hangar when Docked, Remote Fleet Telemetry when Undocked) */}
+                {/* Active Tile 5: Scanner */}
                 <button
                   type="button"
-                  onClick={onOpenShipyard}
-                  className="group flex flex-col items-center gap-1.5 focus-visible:outline-none cursor-pointer"
+                  onClick={onOpenScanner}
+                  className="group flex flex-col items-center gap-2 focus-visible:outline-none cursor-pointer"
                 >
-                  <div
-                    className={`relative w-full aspect-square rounded-2xl border group-active:scale-95 transition-all duration-150 flex flex-col items-center justify-center gap-1 px-1 text-center ${
-                      state.ship.isDocked
-                        ? 'border-emerald-400/60 bg-[#0A2524] group-hover:bg-[#0E312F] group-focus-visible:ring-2 group-focus-visible:ring-emerald-400'
-                        : 'border-sky-500/35 bg-[#0D1A30] group-hover:bg-[#132544] group-focus-visible:ring-2 group-focus-visible:ring-sky-400'
-                    }`}
-                  >
-                    <Wrench
-                      className={`w-5 h-5 ${
-                        state.ship.isDocked ? 'text-emerald-300' : 'text-sky-300'
-                      }`}
-                    />
-                    <span
-                      className={`font-mono text-[8px] tracking-wider leading-tight ${
-                        state.ship.isDocked ? 'text-emerald-300' : 'text-sky-300/85'
-                      }`}
-                    >
-                      {state.ship.isDocked ? 'HANGAR' : 'REMOTE'}
-                    </span>
+                  <div className="relative w-full aspect-square rounded-2xl border border-cyan-500/45 bg-[#092130] group-hover:bg-[#0D2E42] group-active:scale-95 transition-all duration-150 flex items-center justify-center group-focus-visible:ring-2 group-focus-visible:ring-cyan-400">
+                    <Radar className="w-6 h-6 text-cyan-300" />
+                    {unscannedInRangeCount > 0 && (
+                      <span className="absolute top-1.5 right-1.5 min-w-[18px] h-[18px] px-1 rounded-md bg-cyan-400 text-[#050A14] font-mono text-[10px] font-semibold flex items-center justify-center tabular-nums">
+                        {unscannedInRangeCount}
+                      </span>
+                    )}
                   </div>
-                  <span
-                    className={`font-display text-[11px] sm:text-xs font-medium text-center leading-tight whitespace-nowrap ${
-                      state.ship.isDocked ? 'text-emerald-200' : 'text-slate-200'
-                    }`}
-                  >
-                    Shipyard
-                  </span>
-                  <span
-                    className={`text-[9.5px] leading-tight text-center ${
-                      state.ship.isDocked ? 'text-emerald-300/85' : 'text-slate-400'
-                    }`}
-                  >
-                    {state.ship.isDocked ? 'Swap & rename' : 'Fleet telemetry'}
+                  <span className="font-display text-[11px] sm:text-xs font-medium text-slate-200 text-center leading-tight whitespace-nowrap">
+                    Scanner
                   </span>
                 </button>
 
-                {/* 4 Remaining Offline Placeholder Tiles */}
+                {/* Active Tile 6: Logbook */}
+                <button
+                  type="button"
+                  onClick={onOpenLogbook}
+                  className="group flex flex-col items-center gap-2 focus-visible:outline-none cursor-pointer"
+                >
+                  <div className="relative w-full aspect-square rounded-2xl border border-amber-500/40 bg-[#211A0C] group-hover:bg-[#2E2411] group-active:scale-95 transition-all duration-150 flex flex-col items-center justify-center gap-0.5 group-focus-visible:ring-2 group-focus-visible:ring-amber-400">
+                    <BookOpen className="w-5 h-5 text-amber-300" />
+                    <span className="font-mono text-[9.5px] text-amber-200/80 tabular-nums">
+                      {logbookStats.discoveredCount}/{logbookStats.totalCount}
+                    </span>
+                  </div>
+                  <span className="font-display text-[11px] sm:text-xs font-medium text-slate-200 text-center leading-tight whitespace-nowrap">
+                    Logbook
+                  </span>
+                </button>
+
+                {/* Active Tile 7: Cargo */}
+                <button
+                  type="button"
+                  onClick={onOpenCargo}
+                  className="group flex flex-col items-center gap-2 focus-visible:outline-none cursor-pointer"
+                >
+                  <div className="relative w-full aspect-square rounded-2xl border border-orange-500/40 bg-[#23160D] group-hover:bg-[#311F13] group-active:scale-95 transition-all duration-150 flex flex-col items-center justify-center gap-0.5 group-focus-visible:ring-2 group-focus-visible:ring-orange-400">
+                    <Package className="w-5 h-5 text-orange-300" />
+                    <span className="font-mono text-[9.5px] text-orange-200/85 tabular-nums">
+                      {usedCargoSlots}/{maxCargoSlots}
+                    </span>
+                  </div>
+                  <span className="font-display text-[11px] sm:text-xs font-medium text-slate-200 text-center leading-tight whitespace-nowrap">
+                    Cargo
+                  </span>
+                </button>
+
+                {/* Remaining Offline Placeholder Tiles */}
                 {OFFLINE_TILES.map((tile) => {
                   const Icon = tile.icon;
                   return (
@@ -571,7 +658,7 @@ export const AppDrawer: React.FC<AppDrawerProps> = ({
                       onClick={() => onOfflineSubsystemTap(tile.label)}
                       className="group flex flex-col items-center gap-1.5 opacity-55 hover:opacity-75 transition-opacity focus-visible:outline-none cursor-pointer"
                     >
-                      <div className="relative w-full aspect-square rounded-2xl border border-slate-800/90 bg-[#0B1222] group-active:scale-95 transition-transform duration-150 flex flex-col items-center justify-center gap-1 group-focus-visible:ring-2 group-focus-visible:ring-slate-500">
+                      <div className="relative w-full aspect-square rounded-2xl border border-slate-800/90 bg-ui-card group-active:scale-95 transition-transform duration-150 flex flex-col items-center justify-center gap-1 group-focus-visible:ring-2 group-focus-visible:ring-slate-500">
                         <Icon className="w-5 h-5 text-slate-400" />
                         <span className="font-mono text-[8px] tracking-wider text-slate-500">
                           OFFLINE
@@ -616,7 +703,7 @@ export const AppDrawer: React.FC<AppDrawerProps> = ({
               </div>
 
               {/* Home Base / Frontier Outpost Controls */}
-              <div className="rounded-xl border border-slate-800/90 bg-[#0A1426]/80 p-3.5 space-y-2.5">
+              <div className="rounded-xl border border-slate-800/90 bg-ui-band/80 p-3.5 space-y-2.5">
                 {isCurrentHomeSystem && state.homeBase ? (
                   <>
                     <div className="flex items-center justify-between gap-2">
@@ -654,7 +741,7 @@ export const AppDrawer: React.FC<AppDrawerProps> = ({
                           onChange={(e) => setStationNameDraft(e.target.value)}
                           maxLength={28}
                           aria-label="Frontier Outpost name"
-                          className="flex-1 min-w-0 h-9 px-3 rounded-lg border border-slate-700 bg-[#050811] font-mono text-xs text-slate-100 focus:outline-none focus:border-amber-400"
+                          className="flex-1 min-w-0 h-9 px-3 rounded-lg border border-slate-700 bg-ui-inset font-mono text-xs text-slate-100 focus:outline-none focus:border-amber-400"
                         />
                         <button
                           type="submit"
@@ -743,7 +830,7 @@ export const AppDrawer: React.FC<AppDrawerProps> = ({
                         <button
                           type="button"
                           onClick={() => setConfirmingRelocate(false)}
-                          className="h-9 px-3 rounded-lg border border-slate-700 bg-[#0D182D] hover:bg-[#152544] text-xs text-slate-300 cursor-pointer"
+                          className="h-9 px-3 rounded-lg border border-slate-700 bg-ui-control hover:bg-ui-hover text-xs text-slate-300 cursor-pointer"
                         >
                           Cancel
                         </button>
@@ -864,7 +951,7 @@ export const AppDrawer: React.FC<AppDrawerProps> = ({
                             className={`w-full flex items-center justify-between gap-2 text-xs px-2.5 py-2 rounded-lg border transition-colors cursor-pointer ${
                               isWp
                                 ? 'border-emerald-500/55 bg-emerald-950/35 text-emerald-100'
-                                : 'border-slate-800/80 bg-[#0B1528]/70 hover:bg-[#0E1A33] text-slate-100'
+                                : 'border-slate-800/80 bg-ui-card/70 hover:bg-ui-control text-slate-100'
                             }`}
                           >
                             <div className="flex items-center gap-2 min-w-0">
@@ -893,7 +980,7 @@ export const AppDrawer: React.FC<AppDrawerProps> = ({
                       return (
                         <div
                           key={kind}
-                          className="flex items-center justify-between gap-2 text-xs px-2.5 py-2 rounded-lg border border-slate-800/80 bg-[#0B1528]/70"
+                          className="flex items-center justify-between gap-2 text-xs px-2.5 py-2 rounded-lg border border-slate-800/80 bg-ui-card/70"
                         >
                           <div className="flex items-center gap-2 min-w-0">
                             <span
@@ -950,7 +1037,7 @@ export const AppDrawer: React.FC<AppDrawerProps> = ({
                             className={`w-full flex items-center justify-between gap-2 text-xs px-2.5 py-2 rounded-lg border transition-colors cursor-pointer ${
                               isWp
                                 ? 'border-emerald-500/55 bg-emerald-950/35 text-emerald-100'
-                                : 'border-transparent hover:bg-[#0E1A33] text-slate-200'
+                                : 'border-transparent hover:bg-ui-control text-slate-200'
                             }`}
                           >
                             <div className="flex items-center gap-2 min-w-0">
@@ -994,7 +1081,7 @@ export const AppDrawer: React.FC<AppDrawerProps> = ({
                     {sector.sightedSpecies.map((species) => (
                       <div
                         key={species}
-                        className="flex items-center justify-between gap-2 text-xs px-2.5 py-2 rounded-lg border border-slate-800/80 bg-[#0B1528]/70"
+                        className="flex items-center justify-between gap-2 text-xs px-2.5 py-2 rounded-lg border border-slate-800/80 bg-ui-card/70"
                       >
                         <div className="flex items-center gap-2 min-w-0">
                           <span
@@ -1041,7 +1128,7 @@ export const AppDrawer: React.FC<AppDrawerProps> = ({
                           className={`w-full flex items-center justify-between gap-2 text-xs px-2.5 py-2 rounded-lg border transition-colors cursor-pointer ${
                             isWp
                               ? 'border-emerald-500/55 bg-emerald-950/35 text-emerald-100'
-                              : 'border-transparent hover:bg-[#0E1A33] text-slate-200'
+                              : 'border-transparent hover:bg-ui-control text-slate-200'
                           }`}
                         >
                           <div className="flex items-center gap-2 min-w-0">
@@ -1099,7 +1186,7 @@ export const AppDrawer: React.FC<AppDrawerProps> = ({
                             className={`w-full flex items-center justify-between gap-2 text-xs px-2.5 py-2 rounded-lg border transition-colors cursor-pointer ${
                               isPlanetWp
                                 ? 'border-emerald-500/55 bg-emerald-950/35 text-emerald-100'
-                                : 'border-transparent hover:bg-[#0E1A33] text-slate-200'
+                                : 'border-transparent hover:bg-ui-control text-slate-200'
                             }`}
                           >
                             <div className="flex items-center gap-2 min-w-0">
@@ -1145,7 +1232,7 @@ export const AppDrawer: React.FC<AppDrawerProps> = ({
                                 className={`w-full flex items-center justify-between gap-2 text-[11px] pl-7 pr-2.5 py-1.5 rounded-lg border transition-colors cursor-pointer ${
                                   isMoonWp
                                     ? 'border-emerald-500/55 bg-emerald-950/35 text-emerald-100'
-                                    : 'border-transparent hover:bg-[#0E1A33] text-slate-300'
+                                    : 'border-transparent hover:bg-ui-control text-slate-300'
                                 }`}
                               >
                                 <div className="flex items-center gap-2 min-w-0">
@@ -1203,7 +1290,7 @@ export const AppDrawer: React.FC<AppDrawerProps> = ({
                           className={`w-full flex items-center justify-between gap-2 px-2.5 py-2 rounded-lg border transition-colors cursor-pointer ${
                             isWp
                               ? 'border-emerald-500/55 bg-emerald-950/35 text-emerald-100'
-                              : 'border-transparent hover:bg-[#0E1A33] text-slate-300'
+                              : 'border-transparent hover:bg-ui-control text-slate-300'
                           }`}
                         >
                           <div className="flex items-center gap-2 min-w-0">
@@ -1246,8 +1333,79 @@ export const AppDrawer: React.FC<AppDrawerProps> = ({
 
           {view === 'OPTIONS' && (
             <div className="space-y-5">
+              {/* UI Color Theme Selector */}
+              <div className="rounded-xl border border-slate-800/85 bg-ui-band/70 p-4 space-y-3.5">
+                <div className="min-w-0">
+                  <div className="font-display text-sm font-semibold text-slate-100">
+                    UI Color Theme
+                  </div>
+                  <div className="text-xs text-slate-400 mt-0.5">
+                    Customize Ship OS, station console, and cockpit instrumentation colors
+                  </div>
+                </div>
+
+                <div
+                  role="radiogroup"
+                  aria-label="UI Color Theme"
+                  className="grid grid-cols-1 sm:grid-cols-2 gap-2.5"
+                >
+                  {UI_THEMES.map((theme) => {
+                    const selected = uiTheme === theme.id;
+                    return (
+                      <button
+                        key={theme.id}
+                        type="button"
+                        role="radio"
+                        aria-checked={selected}
+                        onClick={() => onChangeUiTheme(theme.id)}
+                        className={`min-h-[54px] px-3 py-2.5 rounded-xl border text-left flex items-center justify-between gap-3 transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400 ${
+                          selected
+                            ? 'border-sky-400/75 bg-ui-accent-bg/85 text-slate-50'
+                            : 'border-slate-800/90 bg-ui-control/80 hover:bg-ui-hover/85 text-slate-200'
+                        }`}
+                      >
+                        <div className="flex items-center gap-3 min-w-0">
+                          <span
+                            aria-hidden="true"
+                            className="w-11 h-7 rounded-md overflow-hidden border border-white/15 flex shrink-0"
+                          >
+                            <span
+                              className="w-4 h-full"
+                              style={{ backgroundColor: theme.swatches[0] }}
+                            />
+                            <span
+                              className="w-3.5 h-full"
+                              style={{ backgroundColor: theme.swatches[1] }}
+                            />
+                            <span
+                              className="flex-1 h-full"
+                              style={{ backgroundColor: theme.swatches[2] }}
+                            />
+                          </span>
+                          <div className="min-w-0">
+                            <div className="font-display text-xs sm:text-sm font-semibold truncate">
+                              {theme.name}
+                            </div>
+                            <div className="font-mono text-[10.5px] text-slate-400 truncate">
+                              {theme.subtitle}
+                            </div>
+                          </div>
+                        </div>
+
+                        {selected && (
+                          <Check
+                            className="w-4 h-4 text-sky-300 shrink-0"
+                            aria-hidden="true"
+                          />
+                        )}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
               {/* Dedicated Minimap Radar Options Group (extensible for future radar filters) */}
-              <div className="rounded-xl border border-slate-800/85 bg-[#0A1324]/70 p-4 space-y-3.5">
+              <div className="rounded-xl border border-slate-800/85 bg-ui-band/70 p-4 space-y-3.5">
                 <div className="flex items-center justify-between gap-4">
                   <div className="min-w-0">
                     <div className="font-display text-sm font-semibold text-slate-100">
@@ -1264,7 +1422,7 @@ export const AppDrawer: React.FC<AppDrawerProps> = ({
                     className={`h-9 px-3.5 rounded-lg border text-xs font-medium flex items-center gap-2 transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
                       radarSettings.enabled
                         ? 'border-sky-400/60 bg-sky-500/15 text-sky-200 hover:bg-sky-500/25'
-                        : 'border-slate-700/90 bg-[#0D182D] text-slate-400 hover:bg-[#152544]'
+                        : 'border-slate-700/90 bg-ui-control text-slate-400 hover:bg-ui-hover'
                     }`}
                   >
                     <Compass
@@ -1301,7 +1459,7 @@ export const AppDrawer: React.FC<AppDrawerProps> = ({
                             className={`h-8 px-3 rounded-lg border font-mono text-xs transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
                               active
                                 ? 'border-teal-400/60 bg-teal-500/15 text-teal-200 hover:bg-teal-500/25'
-                                : 'border-slate-700/90 bg-[#0D182D] text-slate-400 hover:bg-[#152544]'
+                                : 'border-slate-700/90 bg-ui-control text-slate-400 hover:bg-ui-hover'
                             }`}
                           >
                             {active ? 'On' : 'Off'}
@@ -1314,7 +1472,7 @@ export const AppDrawer: React.FC<AppDrawerProps> = ({
               </div>
 
               {/* Flight Guides: Spatial Grid & Nested Orbital Path Rings */}
-              <div className="rounded-xl border border-slate-800/85 bg-[#0A1324]/70 p-4 space-y-3">
+              <div className="rounded-xl border border-slate-800/85 bg-ui-band/70 p-4 space-y-3">
                 <div className="flex items-center justify-between gap-4">
                   <div className="min-w-0">
                     <div className="font-display text-sm font-semibold text-slate-100">
@@ -1333,7 +1491,7 @@ export const AppDrawer: React.FC<AppDrawerProps> = ({
                     className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full border p-[3px] transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400 ${
                       showGridGuides
                         ? 'border-sky-400/70 bg-sky-500/30'
-                        : 'border-slate-700/90 bg-[#070E1C]'
+                        : 'border-slate-700/90 bg-ui-base'
                     }`}
                   >
                     <span
@@ -1366,7 +1524,7 @@ export const AppDrawer: React.FC<AppDrawerProps> = ({
                       className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full border p-[3px] transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-400 ${
                         showOrbitalPaths
                           ? 'border-teal-400/70 bg-teal-500/30'
-                          : 'border-slate-700/90 bg-[#070E1C]'
+                          : 'border-slate-700/90 bg-ui-base'
                       }`}
                     >
                       <span
@@ -1399,13 +1557,45 @@ export const AppDrawer: React.FC<AppDrawerProps> = ({
                     className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full border p-[3px] transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400 ${
                       showEdgeIndicators
                         ? 'border-sky-400/70 bg-sky-500/30'
-                        : 'border-slate-700/90 bg-[#070E1C]'
+                        : 'border-slate-700/90 bg-ui-base'
                     }`}
                   >
                     <span
                       className={`inline-block h-4 w-4 rounded-full transition-transform duration-150 ${
                         showEdgeIndicators
                           ? 'translate-x-5 bg-sky-300 shadow-[0_0_8px_rgba(56,189,248,0.55)]'
+                          : 'translate-x-0 bg-slate-500'
+                      }`}
+                    />
+                  </button>
+                </div>
+
+                {/* Show Orbit Sync Indicator (default off) */}
+                <div className="pt-3 border-t border-slate-800/80 flex items-center justify-between gap-4">
+                  <div className="min-w-0">
+                    <div className="font-display text-sm font-semibold text-slate-100">
+                      Show Orbit Sync Indicator
+                    </div>
+                    <div className="text-xs text-slate-400 mt-0.5">
+                      Show top-right HUD banner when co-moving inside a planet&apos;s gravity sphere
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={showOrbitSyncIndicator}
+                    aria-label="Show Orbit Sync Indicator"
+                    onClick={onToggleOrbitSyncIndicator}
+                    className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full border p-[3px] transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400 ${
+                      showOrbitSyncIndicator
+                        ? 'border-emerald-400/70 bg-emerald-500/30'
+                        : 'border-slate-700/90 bg-ui-base'
+                    }`}
+                  >
+                    <span
+                      className={`inline-block h-4 w-4 rounded-full transition-transform duration-150 ${
+                        showOrbitSyncIndicator
+                          ? 'translate-x-5 bg-emerald-300 shadow-[0_0_8px_rgba(52,211,153,0.55)]'
                           : 'translate-x-0 bg-slate-500'
                       }`}
                     />
@@ -1423,7 +1613,7 @@ export const AppDrawer: React.FC<AppDrawerProps> = ({
                     Choose thumb zone for flight control
                   </div>
                 </div>
-                <div className="flex items-center p-1 rounded-lg bg-[#050A14] border border-slate-800 shrink-0">
+                <div className="flex items-center p-1 rounded-lg bg-ui-inset border border-slate-800 shrink-0">
                   <button
                     type="button"
                     onClick={() => onChangeJoystickSide('left')}
@@ -1462,7 +1652,7 @@ export const AppDrawer: React.FC<AppDrawerProps> = ({
                 <button
                   type="button"
                   onClick={onToggleMute}
-                  className="h-9 px-3.5 rounded-lg border border-slate-700/90 bg-[#0D182D] hover:bg-[#152544] text-xs font-medium text-slate-100 flex items-center gap-2 transition-colors cursor-pointer whitespace-nowrap shrink-0"
+                  className="h-9 px-3.5 rounded-lg border border-slate-700/90 bg-ui-control hover:bg-ui-hover text-xs font-medium text-slate-100 flex items-center gap-2 transition-colors cursor-pointer whitespace-nowrap shrink-0"
                 >
                   {muted ? (
                     <>
@@ -1504,7 +1694,7 @@ export const AppDrawer: React.FC<AppDrawerProps> = ({
                   <button
                     type="button"
                     onClick={onExportSave}
-                    className="h-10 px-3 rounded-lg border border-slate-700/90 bg-[#0D182D] hover:bg-[#152544] active:scale-[0.99] text-slate-100 font-display text-xs sm:text-sm font-medium flex items-center justify-center gap-1.5 transition-all cursor-pointer whitespace-nowrap"
+                    className="h-10 px-3 rounded-lg border border-slate-700/90 bg-ui-control hover:bg-ui-hover active:scale-[0.99] text-slate-100 font-display text-xs sm:text-sm font-medium flex items-center justify-center gap-1.5 transition-all cursor-pointer whitespace-nowrap"
                   >
                     <Download className="w-4 h-4 text-sky-300 shrink-0" />
                     Export Save (JSON)
@@ -1512,7 +1702,7 @@ export const AppDrawer: React.FC<AppDrawerProps> = ({
                   <button
                     type="button"
                     onClick={() => importInputRef.current?.click()}
-                    className="h-10 px-3 rounded-lg border border-slate-700/90 bg-[#0D182D] hover:bg-[#152544] active:scale-[0.99] text-slate-100 font-display text-xs sm:text-sm font-medium flex items-center justify-center gap-1.5 transition-all cursor-pointer whitespace-nowrap"
+                    className="h-10 px-3 rounded-lg border border-slate-700/90 bg-ui-control hover:bg-ui-hover active:scale-[0.99] text-slate-100 font-display text-xs sm:text-sm font-medium flex items-center justify-center gap-1.5 transition-all cursor-pointer whitespace-nowrap"
                   >
                     <Upload className="w-4 h-4 text-emerald-300 shrink-0" />
                     Import Save
@@ -1573,12 +1763,20 @@ export const AppDrawer: React.FC<AppDrawerProps> = ({
               <div className="pt-4 border-t border-slate-800/80 space-y-2.5">
                 <div>
                   <div className="font-display text-sm font-medium text-slate-100">
-                    Encounter & Phenomena Testing
+                    Encounter & Logistics Testing
                   </div>
                   <div className="text-xs text-slate-400 mt-0.5">
-                    Preview rare cosmic phenomena, EM pulses, comets, or lifeforms nearby
+                    Preview phenomena, lifeforms, or load sample cargo into your active hold
                   </div>
                 </div>
+                <button
+                  type="button"
+                  onClick={onDebugLoadSampleCargo}
+                  className="w-full h-10 px-4 rounded-lg border border-amber-500/45 bg-amber-950/30 hover:bg-amber-900/40 active:scale-[0.99] text-amber-200 font-display text-xs sm:text-sm font-medium flex items-center justify-center gap-2 transition-all cursor-pointer whitespace-nowrap"
+                >
+                  <Package className="w-4 h-4 text-amber-300 shrink-0" />
+                  Load Sample Cargo (Debug)
+                </button>
                 <button
                   type="button"
                   onClick={onDebugSpawnPhenomenaNearShip}
@@ -1598,6 +1796,7 @@ export const AppDrawer: React.FC<AppDrawerProps> = ({
               </div>
             </div>
           )}
+          </div>
         </div>
       </div>
     </div>

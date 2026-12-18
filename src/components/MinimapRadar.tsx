@@ -10,6 +10,11 @@ import {
   getShipRadarRange,
 } from '../simulation/ships';
 import {
+  DEFAULT_UI_THEME,
+  getUiThemeDef,
+  isValidUiThemeId,
+} from '../simulation/themes';
+import {
   getAsteroidTransform,
   getMoonPosition,
   getOutpostPosition,
@@ -104,12 +109,22 @@ export const MinimapRadar: React.FC<MinimapRadarProps> = ({
         ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
         ctx.clearRect(0, 0, size, size);
 
+        const rawThemeAttr =
+          typeof document !== 'undefined'
+            ? document.documentElement.getAttribute('data-ui-theme')
+            : null;
+        const activeTheme = getUiThemeDef(
+          isValidUiThemeId(rawThemeAttr) ? rawThemeAttr : DEFAULT_UI_THEME,
+        );
+
         // Translucent dark circular radar dish
         ctx.save();
         ctx.beginPath();
         ctx.arc(half, half, half - 1, 0, Math.PI * 2);
-        ctx.fillStyle = 'rgba(6, 12, 24, 0.72)';
+        ctx.globalAlpha = 0.78;
+        ctx.fillStyle = activeTheme.panelHex;
         ctx.fill();
+        ctx.globalAlpha = 1;
         ctx.clip();
 
         // Concentric range rings & faint crosshairs
@@ -146,13 +161,16 @@ export const MinimapRadar: React.FC<MinimapRadarProps> = ({
           else ctx.lineTo(vx, vy);
         }
         ctx.closePath();
-        ctx.strokeStyle = 'rgba(56, 189, 248, 0.16)';
+        ctx.globalAlpha = 0.18;
+        ctx.strokeStyle = activeTheme.accentHex;
         ctx.lineWidth = 3.5;
         ctx.stroke();
         ctx.setLineDash([4, 3]);
-        ctx.strokeStyle = 'rgba(56, 189, 248, 0.62)';
+        ctx.globalAlpha = 0.65;
+        ctx.strokeStyle = activeTheme.accentHex;
         ctx.lineWidth = 1.25;
         ctx.stroke();
+        ctx.globalAlpha = 1;
         ctx.restore();
 
         // Nearby physical asteroid hazards
@@ -614,6 +632,22 @@ export const MinimapRadar: React.FC<MinimapRadarProps> = ({
             const sx = (Math.sin(t * 91.3 + i * 12.9898) * 0.5 + 0.5) * size;
             const sy = (Math.cos(t * 79.1 + i * 78.233) * 0.5 + 0.5) * size;
             ctx.fillRect(sx, sy, 1.8, 1.8);
+          }
+        }
+
+        // Echo active ship sensor pulse waves on the corner radar dish
+        if (state.scanner.activePulses.length > 0) {
+          for (const pulse of state.scanner.activePulses) {
+            const pX = half + (pulse.originX - sx0) * scale;
+            const pY = half + (pulse.originY - sy0) * scale;
+            const pR = Math.max(2, pulse.radius * scale);
+            const progress = Math.min(1, pulse.age / Math.max(0.01, pulse.duration));
+            const alpha = Math.max(0, (1 - progress) * 0.72);
+            ctx.strokeStyle = `rgba(34, 211, 238, ${alpha.toFixed(3)})`;
+            ctx.lineWidth = 1.4;
+            ctx.beginPath();
+            ctx.arc(pX, pY, pR, 0, Math.PI * 2);
+            ctx.stroke();
           }
         }
 

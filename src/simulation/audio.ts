@@ -5,6 +5,12 @@
 class SpaceAudioEngine {
   private ctx: AudioContext | null = null;
   private muted = false;
+  private beamNodes: {
+    oscBase: OscillatorNode;
+    oscHarmonic: OscillatorNode;
+    filter: BiquadFilterNode;
+    gain: GainNode;
+  } | null = null;
 
   private ensureContext(): AudioContext | null {
     if (this.muted) return null;
@@ -25,6 +31,9 @@ class SpaceAudioEngine {
 
   setMuted(muted: boolean): void {
     this.muted = muted;
+    if (muted) {
+      this.setMiningBeamAudio(false, false);
+    }
   }
 
   isMuted(): boolean {
@@ -269,6 +278,258 @@ class SpaceAudioEngine {
       gain.connect(ctx.destination);
       osc.start(t0);
       osc.stop(t0 + (docked ? 0.36 : 0.22));
+    });
+  }
+
+  playSensorPulse(): void {
+    const ctx = this.ensureContext();
+    if (!ctx) return;
+    const now = ctx.currentTime;
+
+    // Resonant sonar ping carrier
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    osc.type = 'sine';
+    osc.frequency.setValueAtTime(520, now);
+    osc.frequency.exponentialRampToValueAtTime(240, now + 0.52);
+
+    gain.gain.setValueAtTime(0.001, now);
+    gain.gain.linearRampToValueAtTime(0.085, now + 0.025);
+    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.58);
+
+    osc.connect(gain);
+    gain.connect(ctx.destination);
+    osc.start(now);
+    osc.stop(now + 0.6);
+
+    // Subtle high harmonic shimmer
+    const overtone = ctx.createOscillator();
+    const overtoneGain = ctx.createGain();
+    overtone.type = 'triangle';
+    overtone.frequency.setValueAtTime(1040, now);
+    overtone.frequency.exponentialRampToValueAtTime(680, now + 0.34);
+
+    overtoneGain.gain.setValueAtTime(0.001, now);
+    overtoneGain.gain.linearRampToValueAtTime(0.032, now + 0.02);
+    overtoneGain.gain.exponentialRampToValueAtTime(0.001, now + 0.38);
+
+    overtone.connect(overtoneGain);
+    overtoneGain.connect(ctx.destination);
+    overtone.start(now);
+    overtone.stop(now + 0.4);
+  }
+
+  playScanLock(isNewEntry: boolean): void {
+    const ctx = this.ensureContext();
+    if (!ctx) return;
+    const now = ctx.currentTime;
+    const notes = isNewEntry ? [587.33, 783.99, 1046.5] : [659.25, 880.0];
+    notes.forEach((freq, i) => {
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = 'sine';
+      const t0 = now + i * 0.065;
+      osc.frequency.setValueAtTime(freq, t0);
+      gain.gain.setValueAtTime(0.001, t0);
+      gain.gain.linearRampToValueAtTime(isNewEntry ? 0.055 : 0.042, t0 + 0.015);
+      gain.gain.exponentialRampToValueAtTime(
+        0.001,
+        t0 + (isNewEntry ? 0.32 : 0.2),
+      );
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start(t0);
+      osc.stop(t0 + (isNewEntry ? 0.34 : 0.22));
+    });
+  }
+
+  playCargoTransfer(): void {
+    const ctx = this.ensureContext();
+    if (!ctx) return;
+    const now = ctx.currentTime;
+    const notes = [480, 680];
+    notes.forEach((freq, i) => {
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = 'triangle';
+      const t0 = now + i * 0.045;
+      osc.frequency.setValueAtTime(freq, t0);
+      gain.gain.setValueAtTime(0.001, t0);
+      gain.gain.linearRampToValueAtTime(0.045, t0 + 0.01);
+      gain.gain.exponentialRampToValueAtTime(0.001, t0 + 0.09);
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start(t0);
+      osc.stop(t0 + 0.1);
+    });
+  }
+
+  playCargoJettison(): void {
+    const ctx = this.ensureContext();
+    if (!ctx) return;
+    const now = ctx.currentTime;
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    osc.type = 'sawtooth';
+    osc.frequency.setValueAtTime(320, now);
+    osc.frequency.exponentialRampToValueAtTime(92, now + 0.22);
+
+    const filter = ctx.createBiquadFilter();
+    filter.type = 'lowpass';
+    filter.frequency.setValueAtTime(640, now);
+    filter.frequency.exponentialRampToValueAtTime(180, now + 0.22);
+
+    gain.gain.setValueAtTime(0.001, now);
+    gain.gain.linearRampToValueAtTime(0.055, now + 0.018);
+    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.25);
+
+    osc.connect(filter);
+    filter.connect(gain);
+    gain.connect(ctx.destination);
+    osc.start(now);
+    osc.stop(now + 0.27);
+  }
+
+  setMiningBeamAudio(active: boolean, hasImpact: boolean): void {
+    if (!active || this.muted) {
+      if (this.beamNodes && this.ctx) {
+        const nodes = this.beamNodes;
+        this.beamNodes = null;
+        const now = this.ctx.currentTime;
+        try {
+          nodes.gain.gain.cancelScheduledValues(now);
+          nodes.gain.gain.setTargetAtTime(0.0001, now, 0.03);
+          nodes.oscBase.stop(now + 0.12);
+          nodes.oscHarmonic.stop(now + 0.12);
+        } catch {
+          // Ignore already stopped oscillators
+        }
+      }
+      return;
+    }
+
+    const ctx = this.ensureContext();
+    if (!ctx) return;
+    const now = ctx.currentTime;
+
+    if (!this.beamNodes) {
+      const oscBase = ctx.createOscillator();
+      const oscHarmonic = ctx.createOscillator();
+      const filter = ctx.createBiquadFilter();
+      const gain = ctx.createGain();
+
+      oscBase.type = 'sawtooth';
+      oscBase.frequency.setValueAtTime(108, now);
+
+      oscHarmonic.type = 'triangle';
+      oscHarmonic.frequency.setValueAtTime(216, now);
+
+      filter.type = 'bandpass';
+      filter.frequency.setValueAtTime(hasImpact ? 520 : 310, now);
+      filter.Q.setValueAtTime(2.2, now);
+
+      gain.gain.setValueAtTime(0.0001, now);
+      gain.gain.linearRampToValueAtTime(hasImpact ? 0.042 : 0.026, now + 0.06);
+
+      oscBase.connect(filter);
+      oscHarmonic.connect(filter);
+      filter.connect(gain);
+      gain.connect(ctx.destination);
+
+      oscBase.start(now);
+      oscHarmonic.start(now);
+
+      this.beamNodes = { oscBase, oscHarmonic, filter, gain };
+      return;
+    }
+
+    // Smoothly modulate filter brightness & gain when beam makes surface contact
+    this.beamNodes.filter.frequency.setTargetAtTime(
+      hasImpact ? 560 : 300,
+      now,
+      0.04,
+    );
+    this.beamNodes.oscHarmonic.frequency.setTargetAtTime(
+      hasImpact ? 248 : 216,
+      now,
+      0.04,
+    );
+    this.beamNodes.gain.gain.setTargetAtTime(
+      hasImpact ? 0.042 : 0.025,
+      now,
+      0.05,
+    );
+  }
+
+  playMiningHarvest(): void {
+    const ctx = this.ensureContext();
+    if (!ctx) return;
+    const now = ctx.currentTime;
+    const notes = [587.33, 880]; // Crisp D5 -> A5 metallic deposit chime
+    notes.forEach((freq, idx) => {
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      const t0 = now + idx * 0.055;
+      osc.type = 'triangle';
+      osc.frequency.setValueAtTime(freq, t0);
+      osc.frequency.exponentialRampToValueAtTime(freq * 1.03, t0 + 0.14);
+
+      gain.gain.setValueAtTime(0.001, t0);
+      gain.gain.linearRampToValueAtTime(0.055, t0 + 0.012);
+      gain.gain.exponentialRampToValueAtTime(0.001, t0 + 0.19);
+
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start(t0);
+      osc.stop(t0 + 0.21);
+    });
+  }
+
+  playAsteroidDepleted(): void {
+    const ctx = this.ensureContext();
+    if (!ctx) return;
+    const now = ctx.currentTime;
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    osc.type = 'sawtooth';
+    osc.frequency.setValueAtTime(165, now);
+    osc.frequency.exponentialRampToValueAtTime(52, now + 0.24);
+
+    const filter = ctx.createBiquadFilter();
+    filter.type = 'lowpass';
+    filter.frequency.setValueAtTime(420, now);
+    filter.frequency.exponentialRampToValueAtTime(110, now + 0.24);
+
+    gain.gain.setValueAtTime(0.001, now);
+    gain.gain.linearRampToValueAtTime(0.065, now + 0.015);
+    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.26);
+
+    osc.connect(filter);
+    filter.connect(gain);
+    gain.connect(ctx.destination);
+    osc.start(now);
+    osc.stop(now + 0.28);
+  }
+
+  playCargoHoldFull(): void {
+    const ctx = this.ensureContext();
+    if (!ctx) return;
+    const now = ctx.currentTime;
+    [330, 261.63].forEach((freq, idx) => {
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      const t0 = now + idx * 0.11;
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(freq, t0);
+
+      gain.gain.setValueAtTime(0.001, t0);
+      gain.gain.linearRampToValueAtTime(0.055, t0 + 0.012);
+      gain.gain.exponentialRampToValueAtTime(0.001, t0 + 0.12);
+
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start(t0);
+      osc.stop(t0 + 0.13);
     });
   }
 

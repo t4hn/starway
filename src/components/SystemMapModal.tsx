@@ -1328,14 +1328,10 @@ export const SystemMapModal: React.FC<SystemMapModalProps> = ({
       role="dialog"
       aria-modal="true"
       aria-label="Local System Map"
-      className="fixed inset-0 z-40 flex items-center justify-center bg-[#03060E]/82 p-2.5 sm:p-5"
-      onClick={(e) => {
-        if (e.target === e.currentTarget) onClose();
-      }}
+      className="fixed inset-0 z-40 flex flex-col w-full h-[100dvh] bg-ui-base text-slate-100 overflow-hidden"
     >
-      <div className="w-full max-w-4xl h-[min(90dvh,760px)] rounded-2xl border border-slate-700/80 bg-[#070E1C] text-slate-100 shadow-2xl flex flex-col overflow-hidden">
-        {/* Header */}
-        <div className="flex items-center justify-between gap-3 px-4 sm:px-5 py-3.5 border-b border-slate-800/90 shrink-0">
+      {/* Header */}
+      <div className="flex items-center justify-between gap-3 px-4 sm:px-6 pt-[max(0.85rem,env(safe-area-inset-top,14px))] pb-3.5 border-b border-slate-800/90 bg-ui-header/95 shrink-0">
           <div className="min-w-0">
             <div className="font-mono text-[11px] text-sky-400 tabular-nums">
               SYSTEM MAP · SECTOR ({sector.gridX}, {sector.gridY}) ·{' '}
@@ -1353,7 +1349,7 @@ export const SystemMapModal: React.FC<SystemMapModalProps> = ({
             type="button"
             onClick={onClose}
             aria-label="Close System Map"
-            className="w-10 h-10 rounded-lg border border-slate-800 bg-[#0D182D] hover:bg-[#162745] text-slate-300 hover:text-white flex items-center justify-center transition-colors cursor-pointer shrink-0"
+            className="w-10 h-10 rounded-lg border border-slate-800 bg-ui-control hover:bg-ui-hover text-slate-300 hover:text-white flex items-center justify-center transition-colors cursor-pointer shrink-0"
           >
             <X className="w-5 h-5" />
           </button>
@@ -1364,7 +1360,7 @@ export const SystemMapModal: React.FC<SystemMapModalProps> = ({
           {/* Interactive Schematic Canvas */}
           <div
             ref={canvasWrapRef}
-            className="relative flex-1 min-h-[290px] overflow-hidden bg-[#040812]"
+            className="relative flex-1 min-h-[290px] overflow-hidden bg-ui-inset"
           >
             <canvas
               ref={canvasRef}
@@ -1378,7 +1374,7 @@ export const SystemMapModal: React.FC<SystemMapModalProps> = ({
             />
 
             {/* Top-left scale hint */}
-            <div className="pointer-events-none absolute top-3 left-3 font-mono text-[10px] text-slate-400/90 bg-[#070E1C]/80 border border-slate-800/80 px-2.5 py-1 rounded-md">
+            <div className="pointer-events-none absolute top-3 left-3 font-mono text-[10px] text-slate-400/90 bg-ui-base/80 border border-slate-800/80 px-2.5 py-1 rounded-md">
               Hex R 14,000 u · Tap body to lock waypoint
             </div>
 
@@ -1388,7 +1384,7 @@ export const SystemMapModal: React.FC<SystemMapModalProps> = ({
                 type="button"
                 onClick={() => zoomBy(1.3)}
                 aria-label="Zoom in"
-                className="w-9 h-9 rounded-lg border border-slate-700/80 bg-[#0A1326]/90 hover:bg-[#142342] text-slate-200 flex items-center justify-center cursor-pointer"
+                className="w-9 h-9 rounded-lg border border-slate-700/80 bg-ui-band/90 hover:bg-ui-hover text-slate-200 flex items-center justify-center cursor-pointer"
               >
                 <Plus className="w-4 h-4" />
               </button>
@@ -1396,7 +1392,7 @@ export const SystemMapModal: React.FC<SystemMapModalProps> = ({
                 type="button"
                 onClick={() => zoomBy(0.76)}
                 aria-label="Zoom out"
-                className="w-9 h-9 rounded-lg border border-slate-700/80 bg-[#0A1326]/90 hover:bg-[#142342] text-slate-200 flex items-center justify-center cursor-pointer"
+                className="w-9 h-9 rounded-lg border border-slate-700/80 bg-ui-band/90 hover:bg-ui-hover text-slate-200 flex items-center justify-center cursor-pointer"
               >
                 <Minus className="w-4 h-4" />
               </button>
@@ -1405,7 +1401,7 @@ export const SystemMapModal: React.FC<SystemMapModalProps> = ({
                 onClick={centerOnShip}
                 aria-label="Center on ship"
                 title="Center on ship"
-                className="w-9 h-9 rounded-lg border border-slate-700/80 bg-[#0A1326]/90 hover:bg-[#142342] text-sky-300 flex items-center justify-center cursor-pointer"
+                className="w-9 h-9 rounded-lg border border-slate-700/80 bg-ui-band/90 hover:bg-ui-hover text-sky-300 flex items-center justify-center cursor-pointer"
               >
                 <LocateFixed className="w-4 h-4" />
               </button>
@@ -1414,7 +1410,7 @@ export const SystemMapModal: React.FC<SystemMapModalProps> = ({
                 onClick={fitSector}
                 aria-label="Fit full sector"
                 title="Fit full sector"
-                className="w-9 h-9 rounded-lg border border-slate-700/80 bg-[#0A1326]/90 hover:bg-[#142342] text-slate-200 flex items-center justify-center cursor-pointer"
+                className="w-9 h-9 rounded-lg border border-slate-700/80 bg-ui-band/90 hover:bg-ui-hover text-slate-200 flex items-center justify-center cursor-pointer"
               >
                 <Maximize2 className="w-4 h-4" />
               </button>
@@ -1422,9 +1418,9 @@ export const SystemMapModal: React.FC<SystemMapModalProps> = ({
           </div>
 
           {/* Right / Bottom Celestial Body, Home Base & Waypoint Panel */}
-          <div className="w-full md:w-76 border-t md:border-t-0 md:border-l border-slate-800/90 bg-[#091224] flex flex-col max-h-[42%] md:max-h-none shrink-0">
+          <div className="w-full md:w-76 border-t md:border-t-0 md:border-l border-slate-800/90 bg-ui-header flex flex-col max-h-[42%] md:max-h-none shrink-0">
             {/* Home Base / Frontier Outpost Control Bar */}
-            <div className="px-4 py-3 border-b border-slate-800/80 bg-[#0B162C]/75 shrink-0">
+            <div className="px-4 py-3 border-b border-slate-800/80 bg-ui-card/75 shrink-0">
               {isCurrentHomeSystem && homeBase ? (
                 <div className="space-y-2">
                   <div className="flex items-center justify-between gap-2">
@@ -1462,7 +1458,7 @@ export const SystemMapModal: React.FC<SystemMapModalProps> = ({
                         onChange={(e) => setStationNameDraft(e.target.value)}
                         maxLength={28}
                         aria-label="Outpost name"
-                        className="flex-1 min-w-0 h-8 px-2.5 rounded-md border border-slate-700 bg-[#050A15] font-mono text-xs text-slate-100 focus:outline-none focus:border-amber-400"
+                        className="flex-1 min-w-0 h-8 px-2.5 rounded-md border border-slate-700 bg-ui-inset font-mono text-xs text-slate-100 focus:outline-none focus:border-amber-400"
                       />
                       <button
                         type="submit"
@@ -1514,7 +1510,7 @@ export const SystemMapModal: React.FC<SystemMapModalProps> = ({
                       <button
                         type="button"
                         onClick={() => setConfirmingRelocate(false)}
-                        className="h-8 px-2.5 rounded-md border border-slate-700 bg-[#0D182D] hover:bg-[#152544] text-xs text-slate-300 cursor-pointer whitespace-nowrap"
+                        className="h-8 px-2.5 rounded-md border border-slate-700 bg-ui-control hover:bg-ui-hover text-xs text-slate-300 cursor-pointer whitespace-nowrap"
                       >
                         Cancel
                       </button>
@@ -1597,7 +1593,7 @@ export const SystemMapModal: React.FC<SystemMapModalProps> = ({
                       className={`w-full text-left px-2.5 py-2 rounded-lg border transition-colors flex items-center justify-between gap-2 cursor-pointer ${
                         isActive
                           ? 'border-emerald-500/60 bg-emerald-950/40 text-emerald-100'
-                          : 'border-transparent hover:border-slate-800 hover:bg-[#0E1A33] text-slate-200'
+                          : 'border-transparent hover:border-slate-800 hover:bg-ui-control text-slate-200'
                       } ${entry.kind === 'MOON' ? 'pl-5' : ''}`}
                     >
                       <div className="flex items-center gap-2 min-w-0">
@@ -1635,6 +1631,5 @@ export const SystemMapModal: React.FC<SystemMapModalProps> = ({
           </div>
         </div>
       </div>
-    </div>
   );
 };

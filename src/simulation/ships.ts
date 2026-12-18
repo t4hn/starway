@@ -2,6 +2,7 @@ import { OwnedShip, ShipHullType, ShipSpec } from '../types/universe';
 
 export const BASE_RADAR_RANGE_UNITS = 4600;
 export const BASE_BIO_RADAR_RANGE_UNITS = 18125;
+export const BASE_SCANNER_RANGE_UNITS = 1900;
 export const DEFAULT_ACTIVE_SHIP_ID = 'ship-helios-surveyor';
 
 export const SHIP_HULL_ORDER: readonly ShipHullType[] = [
@@ -39,6 +40,7 @@ export const SHIP_HULL_CATALOG: Readonly<Record<ShipHullType, ShipSpec>> = {
     collisionRadius: 15,
     radarRangeMultiplier: 1.0,
     sightingRangeMultiplier: 1.0,
+    cargoSlots: 3,
     thrusterPorts: [
       { x: -13, y: -6.2, widthScale: 0.62, lengthScale: 1.05 },
       { x: -13, y: 6.2, widthScale: 0.62, lengthScale: 1.05 },
@@ -47,6 +49,7 @@ export const SHIP_HULL_CATALOG: Readonly<Record<ShipHullType, ShipSpec>> = {
       maneuverability: 94,
       cruiseSpeed: 64,
       sensorRange: 60,
+      cargoCapacity: 22,
     },
   },
   HELIOS_SURVEYOR: {
@@ -72,6 +75,7 @@ export const SHIP_HULL_CATALOG: Readonly<Record<ShipHullType, ShipSpec>> = {
     collisionRadius: 17,
     radarRangeMultiplier: 1.15,
     sightingRangeMultiplier: 1.15,
+    cargoSlots: 6,
     thrusterPorts: [
       { x: -15, y: -7.5, widthScale: 0.76, lengthScale: 1.0 },
       { x: -15, y: 7.5, widthScale: 0.76, lengthScale: 1.0 },
@@ -80,6 +84,7 @@ export const SHIP_HULL_CATALOG: Readonly<Record<ShipHullType, ShipSpec>> = {
       maneuverability: 74,
       cruiseSpeed: 76,
       sensorRange: 74,
+      cargoCapacity: 44,
     },
   },
   AEGIS_CARTOGRAPHER: {
@@ -105,6 +110,7 @@ export const SHIP_HULL_CATALOG: Readonly<Record<ShipHullType, ShipSpec>> = {
     collisionRadius: 21,
     radarRangeMultiplier: 1.45,
     sightingRangeMultiplier: 1.45,
+    cargoSlots: 10,
     thrusterPorts: [
       { x: -17, y: -11.5, widthScale: 0.74, lengthScale: 0.92 },
       { x: -18, y: 0, widthScale: 1.08, lengthScale: 1.24 },
@@ -114,6 +120,7 @@ export const SHIP_HULL_CATALOG: Readonly<Record<ShipHullType, ShipSpec>> = {
       maneuverability: 52,
       cruiseSpeed: 96,
       sensorRange: 96,
+      cargoCapacity: 72,
     },
   },
   HEAVY_CRUISER: {
@@ -139,6 +146,7 @@ export const SHIP_HULL_CATALOG: Readonly<Record<ShipHullType, ShipSpec>> = {
     collisionRadius: 25,
     radarRangeMultiplier: 1.3913,
     sightingRangeMultiplier: 1.4,
+    cargoSlots: 14,
     thrusterPorts: [
       { x: -41.2, y: -8.2, widthScale: 0.76, lengthScale: 1.0 },
       { x: -42.2, y: 0, widthScale: 1.18, lengthScale: 1.38 },
@@ -148,6 +156,7 @@ export const SHIP_HULL_CATALOG: Readonly<Record<ShipHullType, ShipSpec>> = {
       maneuverability: 38,
       cruiseSpeed: 98,
       sensorRange: 94,
+      cargoCapacity: 100,
     },
   },
 };
@@ -182,24 +191,28 @@ export function createStarterHangarShips(): OwnedShip[] {
       hullType: 'VANGUARD_DART',
       customName: SHIP_HULL_CATALOG.VANGUARD_DART.defaultName,
       totalDistanceFlown: 0,
+      cargo: [],
     },
     {
       id: DEFAULT_ACTIVE_SHIP_ID,
       hullType: 'HELIOS_SURVEYOR',
       customName: SHIP_HULL_CATALOG.HELIOS_SURVEYOR.defaultName,
       totalDistanceFlown: 0,
+      cargo: [],
     },
     {
       id: 'ship-aegis-cartographer',
       hullType: 'AEGIS_CARTOGRAPHER',
       customName: SHIP_HULL_CATALOG.AEGIS_CARTOGRAPHER.defaultName,
       totalDistanceFlown: 0,
+      cargo: [],
     },
     {
       id: 'ship-heavy-cruiser',
       hullType: 'HEAVY_CRUISER',
       customName: SHIP_HULL_CATALOG.HEAVY_CRUISER.defaultName,
       totalDistanceFlown: 0,
+      cargo: [],
     },
   ];
 }
@@ -218,6 +231,7 @@ export function getActiveOwnedShip(
       hullType: 'HELIOS_SURVEYOR',
       customName: SHIP_HULL_CATALOG.HELIOS_SURVEYOR.defaultName,
       totalDistanceFlown: 0,
+      cargo: [],
     }
   );
 }
@@ -235,6 +249,15 @@ export function getShipRadarRange(spec: ShipSpec): number {
 
 export function getShipBioRadarRange(spec: ShipSpec): number {
   return Math.round(BASE_BIO_RADAR_RANGE_UNITS * spec.radarRangeMultiplier);
+}
+
+/**
+ * Active Sensor Pulse sweep radius in world units.
+ * High-sensor hulls (Aegis Cartographer 1.45×, Heavy Cruiser 1.39×, Helios Surveyor 1.15×)
+ * cover substantially wider areas than the nimble Vanguard Dart (1.0×).
+ */
+export function getShipScannerRange(spec: ShipSpec): number {
+  return Math.round(BASE_SCANNER_RANGE_UNITS * spec.radarRangeMultiplier);
 }
 
 export function formatFlightDistance(units: number): string {

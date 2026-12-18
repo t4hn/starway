@@ -143,12 +143,12 @@ export const NewGalaxyModal: React.FC<NewGalaxyModalProps> = ({
       role="dialog"
       aria-modal="true"
       aria-label="New Galaxy Generator"
-      className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-[#03060E]/82 backdrop-blur-[3px] p-0 sm:p-4"
+      className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-ui-inset/82 backdrop-blur-[3px] p-0 sm:p-4"
       onClick={(e) => {
         if (e.target === e.currentTarget) onCancel();
       }}
     >
-      <div className="w-full max-w-xl rounded-t-3xl sm:rounded-2xl border-t sm:border border-slate-700/80 bg-[#080F1E] text-slate-100 shadow-2xl overflow-hidden flex flex-col max-h-[92dvh]">
+      <div className="w-full max-w-xl rounded-t-3xl sm:rounded-2xl border-t sm:border border-slate-700/80 bg-ui-header text-slate-100 shadow-2xl overflow-hidden flex flex-col max-h-[92dvh]">
         {/* Header */}
         <div className="pt-2.5 pb-3.5 px-5 border-b border-slate-800/90 shrink-0">
           <div className="w-10 h-1 rounded-full bg-slate-600/60 mx-auto mb-3 sm:hidden" />
@@ -165,7 +165,7 @@ export const NewGalaxyModal: React.FC<NewGalaxyModalProps> = ({
               type="button"
               onClick={onCancel}
               aria-label="Cancel galaxy generator"
-              className="w-9 h-9 rounded-lg border border-slate-800 bg-[#0D172B] hover:bg-[#162542] text-slate-300 hover:text-white flex items-center justify-center transition-colors cursor-pointer shrink-0"
+              className="w-9 h-9 rounded-lg border border-slate-800 bg-ui-control hover:bg-ui-hover text-slate-300 hover:text-white flex items-center justify-center transition-colors cursor-pointer shrink-0"
             >
               <X className="w-4 h-4" />
             </button>
@@ -201,12 +201,12 @@ export const NewGalaxyModal: React.FC<NewGalaxyModalProps> = ({
                 maxLength={24}
                 spellCheck={false}
                 placeholder="HELIOS-265X"
-                className="flex-1 min-w-0 h-11 px-3.5 rounded-lg border border-slate-700/90 bg-[#050811] font-mono text-sm text-slate-100 uppercase tracking-wider focus:outline-none focus:border-sky-400"
+                className="flex-1 min-w-0 h-11 px-3.5 rounded-lg border border-slate-700/90 bg-ui-inset font-mono text-sm text-slate-100 uppercase tracking-wider focus:outline-none focus:border-sky-400"
               />
               <button
                 type="button"
                 onClick={handleRandomizeSeed}
-                className="h-11 px-3.5 rounded-lg border border-slate-700/90 bg-[#0D172B] hover:bg-[#162746] active:scale-[0.98] text-slate-100 font-display text-xs sm:text-sm font-medium flex items-center gap-2 transition-all cursor-pointer whitespace-nowrap shrink-0"
+                className="h-11 px-3.5 rounded-lg border border-slate-700/90 bg-ui-control hover:bg-ui-hover active:scale-[0.98] text-slate-100 font-display text-xs sm:text-sm font-medium flex items-center gap-2 transition-all cursor-pointer whitespace-nowrap shrink-0"
               >
                 <Dices className="w-4 h-4 text-sky-300 shrink-0" />
                 Randomize
@@ -236,7 +236,7 @@ export const NewGalaxyModal: React.FC<NewGalaxyModalProps> = ({
                     className={`min-h-[44px] px-2.5 py-2 rounded-lg border font-display text-xs sm:text-sm font-medium transition-all cursor-pointer whitespace-nowrap text-center ${
                       isActive
                         ? 'border-sky-400/80 bg-sky-500/18 text-sky-100'
-                        : 'border-slate-800 bg-[#0B1426] hover:bg-[#12203B] text-slate-300 hover:text-slate-100'
+                        : 'border-slate-800 bg-ui-card hover:bg-ui-hover text-slate-300 hover:text-slate-100'
                     }`}
                   >
                     {preset.label}
@@ -317,7 +317,7 @@ export const NewGalaxyModal: React.FC<NewGalaxyModalProps> = ({
         </div>
 
         {/* Footer Actions */}
-        <div className="px-5 pt-3.5 pb-[max(1.25rem,env(safe-area-inset-bottom,20px))] border-t border-slate-800/90 bg-[#060C19] shrink-0 space-y-3">
+        <div className="px-5 pt-3.5 pb-[max(1.25rem,env(safe-area-inset-bottom,20px))] border-t border-slate-800/90 bg-ui-base shrink-0 space-y-3">
           <div className="font-mono text-[11px] text-slate-400 text-center tabular-nums">
             Clears charted sectors & resets ship to Sector (16, 16)
           </div>
@@ -325,7 +325,7 @@ export const NewGalaxyModal: React.FC<NewGalaxyModalProps> = ({
             <button
               type="button"
               onClick={onCancel}
-              className="h-11 px-4 rounded-lg border border-slate-700/90 bg-[#0D172B] hover:bg-[#152442] text-slate-200 font-display text-sm font-medium transition-colors cursor-pointer whitespace-nowrap"
+              className="h-11 px-4 rounded-lg border border-slate-700/90 bg-ui-control hover:bg-ui-hover text-slate-200 font-display text-sm font-medium transition-colors cursor-pointer whitespace-nowrap"
             >
               Cancel
             </button>

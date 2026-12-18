@@ -5,8 +5,11 @@ import {
   HeliosSaveData,
   HomeBaseConfig,
   JoystickSide,
+  LogbookEntry,
   OwnedShip,
+  ProspectedSiteRecord,
   RadarSettings,
+  ResourceDeposit,
   SavedOptions,
   SavedSectorDelta,
   SectorBookmark,
@@ -21,14 +24,41 @@ import {
   ensureSectorCached,
 } from './engine';
 import { clampPointToHex, SECTOR_HEX_APOTHEM } from './hexMath';
+import {
+  sanitizeCargoSlots,
+  sanitizeWarehouseInventory,
+} from './inventory';
+import {
+  DEFAULT_UI_THEME,
+  isValidUiThemeId,
+  readStoredUiTheme,
+} from './themes';
+import {
+  getBioArchetypeId,
+  getLogbookSpec,
+  getPhenomenonArchetypeId,
+  isValidLogbookArchetypeId,
+  recordLogbookDiscovery,
+} from './logbook';
 import { createSectorPhenomenaState } from './phenomena';
+import {
+  generateBioSpecimenDeposits,
+  generatePhenomenonDeposits,
+  getRichnessRank,
+  isValidDepositRichness,
+  resolveResourceId,
+} from './resources';
+import { createInitialScannerState, getBioScanTargetId } from './scanner';
 import {
   createStarterHangarShips,
   DEFAULT_ACTIVE_SHIP_ID,
+  getShipSpec,
   isValidShipHullType,
   sanitizeShipName,
 } from './ships';
 import {
+  formatBioSpeciesName,
+  formatPhenomenonKindName,
   getOutpostPosition,
   getSectorOutpost,
   sanitizeGalaxyConfig,
@@ -39,7 +69,7 @@ import {
   START_GRID_Y,
 } from './worldGen';
 
-export const CURRENT_SAVE_VERSION = 3;
+export const CURRENT_SAVE_VERSION = 6;
 export const SAVE_STORAGE_KEY = 'helios_drift_save_v3';
 
 const LEGACY_SAVE_STORAGE_KEY = 'helios_drift_save_v2';
@@ -76,6 +106,8 @@ export const DEFAULT_SAVED_OPTIONS: SavedOptions = {
   showGridGuides: true,
   showOrbitalPaths: true,
   showEdgeIndicators: true,
+  showOrbitSyncIndicator: false,
+  uiTheme: DEFAULT_UI_THEME,
 };
 
 export interface HydratedSaveResult {
@@ -107,6 +139,8 @@ function sanitizeOptions(raw: unknown, fallback?: SavedOptions): SavedOptions {
       showGridGuides: base.showGridGuides,
       showOrbitalPaths: base.showOrbitalPaths,
       showEdgeIndicators: base.showEdgeIndicators,
+      showOrbitSyncIndicator: base.showOrbitSyncIndicator,
+      uiTheme: base.uiTheme,
     };
   }
 
@@ -149,6 +183,11 @@ function sanitizeOptions(raw: unknown, fallback?: SavedOptions): SavedOptions {
       typeof raw.showEdgeIndicators === 'boolean'
         ? raw.showEdgeIndicators
         : base.showEdgeIndicators,
+    showOrbitSyncIndicator:
+      typeof raw.showOrbitSyncIndicator === 'boolean'
+        ? raw.showOrbitSyncIndicator
+        : base.showOrbitSyncIndicator,
+    uiTheme: isValidUiThemeId(raw.uiTheme) ? raw.uiTheme : base.uiTheme,
   };
 }
 
@@ -160,6 +199,8 @@ function readLegacyOptionsFromStorage(): SavedOptions {
     showGridGuides: DEFAULT_SAVED_OPTIONS.showGridGuides,
     showOrbitalPaths: DEFAULT_SAVED_OPTIONS.showOrbitalPaths,
     showEdgeIndicators: DEFAULT_SAVED_OPTIONS.showEdgeIndicators,
+    showOrbitSyncIndicator: DEFAULT_SAVED_OPTIONS.showOrbitSyncIndicator,
+    uiTheme: readStoredUiTheme(),
   };
   if (typeof window === 'undefined') return opts;
   try {
@@ -217,6 +258,143 @@ function sanitizePhenomenaList(raw: unknown): CosmicPhenomenonKind[] {
   );
 }
 
+function sanitizeScannedBodyIds(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const item of raw) {
+    if (typeof item !== 'string') continue;
+    const trimmed = item.trim().slice(0, 96);
+    if (!trimmed || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    out.push(trimmed);
+    if (out.length >= 128) break;
+  }
+  return out;
+}
+
+function sanitizeResourceDeposits(raw: unknown): ResourceDeposit[] {
+  if (!Array.isArray(raw)) return [];
+  const byId = new Map<ResourceDeposit['resourceId'], ResourceDeposit>();
+  for (const item of raw) {
+    if (!isRecord(item)) continue;
+    const resolvedId = resolveResourceId(item.resourceId);
+    if (!resolvedId) continue;
+    if (!isValidDepositRichness(item.richness)) continue;
+    const existing = byId.get(resolvedId);
+    if (
+      !existing ||
+      getRichnessRank(item.richness) > getRichnessRank(existing.richness)
+    ) {
+      byId.set(resolvedId, {
+        resourceId: resolvedId,
+        richness: item.richness,
+      });
+    }
+    if (byId.size >= 8) break;
+  }
+  return Array.from(byId.values()).sort(
+    (a, b) => getRichnessRank(b.richness) - getRichnessRank(a.richness),
+  );
+}
+
+function sanitizeProspectedSites(raw: unknown): ProspectedSiteRecord[] {
+  if (!Array.isArray(raw)) return [];
+  const out: ProspectedSiteRecord[] = [];
+  const seen = new Set<string>();
+  for (const item of raw) {
+    if (!isRecord(item)) continue;
+    const bodyId =
+      typeof item.bodyId === 'string' ? item.bodyId.trim().slice(0, 96) : '';
+    const bodyName =
+      typeof item.bodyName === 'string'
+        ? item.bodyName.trim().slice(0, 64)
+        : '';
+    const gridX = item.gridX;
+    const gridY = item.gridY;
+    if (
+      !bodyId ||
+      !bodyName ||
+      seen.has(bodyId) ||
+      typeof gridX !== 'number' ||
+      !Number.isInteger(gridX) ||
+      typeof gridY !== 'number' ||
+      !Number.isInteger(gridY)
+    ) {
+      continue;
+    }
+    seen.add(bodyId);
+    const normSecKey = sectorKey(gridX, gridY);
+    const sectorName =
+      typeof item.sectorName === 'string' && item.sectorName.trim().length > 0
+        ? item.sectorName.trim().slice(0, 64)
+        : `Sector (${gridX}, ${gridY})`;
+
+    out.push({
+      bodyId,
+      bodyName,
+      sectorKey: normSecKey,
+      sectorName,
+      gridX,
+      gridY,
+      deposits: sanitizeResourceDeposits(item.deposits),
+      scannedAt: Math.max(0, finiteNumber(item.scannedAt, 0)),
+    });
+    if (out.length >= 24) break;
+  }
+  return out;
+}
+
+function sanitizeLogbook(raw: unknown): Record<string, LogbookEntry> {
+  if (!isRecord(raw)) return {};
+  const result: Record<string, LogbookEntry> = {};
+
+  for (const [key, val] of Object.entries(raw)) {
+    if (!isRecord(val)) continue;
+    const candidateId = isValidLogbookArchetypeId(val.archetypeId)
+      ? val.archetypeId
+      : isValidLogbookArchetypeId(key)
+        ? key
+        : null;
+    if (!candidateId) continue;
+
+    const spec = getLogbookSpec(candidateId);
+    const firstGridX = Math.trunc(finiteNumber(val.firstGridX, START_GRID_X));
+    const firstGridY = Math.trunc(finiteNumber(val.firstGridY, START_GRID_Y));
+    const firstSectorKey = sectorKey(firstGridX, firstGridY);
+    const firstSectorName =
+      typeof val.firstSectorName === 'string' &&
+      val.firstSectorName.trim().length > 0
+        ? val.firstSectorName.trim().slice(0, 64)
+        : `Sector (${firstGridX}, ${firstGridY})`;
+    const firstBodyName =
+      typeof val.firstBodyName === 'string' &&
+      val.firstBodyName.trim().length > 0
+        ? val.firstBodyName.trim().slice(0, 64)
+        : spec.title;
+    const prospectedSites = sanitizeProspectedSites(val.prospectedSites);
+    const scanCount = Math.max(
+      1,
+      Math.trunc(finiteNumber(val.scanCount, prospectedSites.length || 1)),
+    );
+
+    result[candidateId] = {
+      archetypeId: candidateId,
+      category: spec.category,
+      firstDiscoveredAt: Math.max(0, finiteNumber(val.firstDiscoveredAt, 0)),
+      firstSectorKey,
+      firstSectorName,
+      firstGridX,
+      firstGridY,
+      firstBodyName,
+      scanCount,
+      prospectedSites,
+    };
+  }
+
+  return result;
+}
+
 function sanitizeHomeBase(raw: unknown): HomeBaseConfig | null {
   if (!isRecord(raw)) return null;
   const q = raw.q;
@@ -270,6 +448,10 @@ function sanitizeFleet(
           0,
           Math.round(finiteNumber(entry.totalDistanceFlown, 0)),
         ),
+        cargo: sanitizeCargoSlots(
+          entry.cargo,
+          getShipSpec(entry.hullType).cargoSlots,
+        ),
       });
     }
   }
@@ -282,7 +464,7 @@ function sanitizeFleet(
         ? `${starter.id}-${sanitized.length + 1}`
         : starter.id;
       seenIds.add(id);
-      sanitized.push({ ...starter, id });
+      sanitized.push({ ...starter, id, cargo: [] });
     }
   }
 
@@ -331,6 +513,57 @@ function migrateV2ToV3(
     saveVersion: 3,
     activeShipId: fleet.activeShipId,
     hangarShips: fleet.hangarShips,
+  };
+}
+
+/**
+ * Migrates a saveVersion 3 snapshot to saveVersion 4 by adding empty-safe
+ * Scanner & Galactic Logbook containers while keeping all galaxies, explored hexes,
+ * bookmarks, fleet ships, and Home Outpost data intact.
+ */
+function migrateV3ToV4(
+  v3: Record<string, unknown>,
+): Record<string, unknown> {
+  return {
+    ...v3,
+    saveVersion: 4,
+    logbook: sanitizeLogbook(v3.logbook),
+  };
+}
+
+/**
+ * Migrates a saveVersion 4 snapshot to saveVersion 5 by attaching per-ship cargo holds
+ * (defaulting cleanly to empty arrays) and the unlimited Outpost Warehouse dictionary
+ * while keeping all galaxies, Logbook entries, scanned bodies, fleet ships, and Home Outpost intact.
+ */
+function migrateV4ToV5(
+  v4: Record<string, unknown>,
+): Record<string, unknown> {
+  const fleet = sanitizeFleet(v4.activeShipId, v4.hangarShips);
+  return {
+    ...v4,
+    saveVersion: 5,
+    activeShipId: fleet.activeShipId,
+    hangarShips: fleet.hangarShips,
+    outpostWarehouse: sanitizeWarehouseInventory(v4.outpostWarehouse),
+  };
+}
+
+/**
+ * Migrates a saveVersion 5 snapshot to saveVersion 6 by mapping legacy resource IDs
+ * in ship holds, Outpost Warehouse, and Logbook prospect records to the simplified 19-item catalog.
+ */
+function migrateV5ToV6(
+  v5: Record<string, unknown>,
+): Record<string, unknown> {
+  const fleet = sanitizeFleet(v5.activeShipId, v5.hangarShips);
+  return {
+    ...v5,
+    saveVersion: 6,
+    activeShipId: fleet.activeShipId,
+    hangarShips: fleet.hangarShips,
+    outpostWarehouse: sanitizeWarehouseInventory(v5.outpostWarehouse),
+    logbook: sanitizeLogbook(v5.logbook),
   };
 }
 
@@ -491,8 +724,21 @@ export function migrateSaveData(
     workingVersion = 3;
   }
 
-  // Example future migration:
-  // if (workingVersion === 3) { working = migrateV3ToV4(working); workingVersion = 4; }
+  if (workingVersion === 3) {
+    working = migrateV3ToV4(working);
+    workingVersion = 4;
+  }
+
+  if (workingVersion === 4) {
+    working = migrateV4ToV5(working);
+    workingVersion = 5;
+  }
+
+  if (workingVersion === 5) {
+    working = migrateV5ToV6(working);
+    workingVersion = 6;
+  }
+
   void workingVersion;
 
   // Validate & sanitize v1 canonical fields
@@ -566,6 +812,11 @@ export function migrateSaveData(
         delta.sightedPhenomena = phens;
       }
 
+      const scannedBodyIds = sanitizeScannedBodyIds(entry.scannedBodyIds);
+      if (scannedBodyIds.length > 0) {
+        delta.scannedBodyIds = scannedBodyIds;
+      }
+
       visitedAndScannedSectors[normKey] = delta;
     }
   }
@@ -591,7 +842,9 @@ export function migrateSaveData(
     activeShipId: fleet.activeShipId,
     hangarShips: fleet.hangarShips,
     homeBase: sanitizeHomeBase(working.homeBase),
+    outpostWarehouse: sanitizeWarehouseInventory(working.outpostWarehouse),
     visitedAndScannedSectors,
+    logbook: sanitizeLogbook(working.logbook),
     options: sanitizeOptions(working.options, fallbackOptions),
   };
 }
@@ -636,7 +889,23 @@ export function serializeSaveData(
       delta.sightedPhenomena = [...phen];
     }
 
+    const scannedIds = state.scannedBodies[key];
+    if (scannedIds && scannedIds.length > 0) {
+      delta.scannedBodyIds = [...scannedIds];
+    }
+
     visitedAndScannedSectors[key] = delta;
+  }
+
+  const serializedLogbook: Record<string, LogbookEntry> = {};
+  for (const [archId, entry] of Object.entries(state.logbook)) {
+    serializedLogbook[archId] = {
+      ...entry,
+      prospectedSites: entry.prospectedSites.map((site) => ({
+        ...site,
+        deposits: site.deposits.map((d) => ({ ...d })),
+      })),
+    };
   }
 
   return {
@@ -661,9 +930,15 @@ export function serializeSaveData(
       hullType: s.hullType,
       customName: s.customName,
       totalDistanceFlown: Math.max(0, Math.round(s.totalDistanceFlown)),
+      cargo: s.cargo.map((slot) => ({
+        itemId: slot.itemId,
+        quantity: slot.quantity,
+      })),
     })),
     homeBase: state.homeBase ? { ...state.homeBase } : null,
+    outpostWarehouse: { ...state.outpostWarehouse },
     visitedAndScannedSectors,
+    logbook: serializedLogbook,
     options: sanitizeOptions(options),
   };
 }
@@ -683,6 +958,7 @@ export function hydrateSaveData(save: HeliosSaveData): HydratedSaveResult {
   const restoredBookmarks: Record<string, SectorBookmark> = {};
   const restoredBioSightings: Record<string, BioSpeciesKind[]> = {};
   const restoredPhenomenonSightings: Record<string, CosmicPhenomenonKind[]> = {};
+  const restoredScannedBodies: Record<string, string[]> = {};
 
   for (const delta of Object.values(save.visitedAndScannedSectors)) {
     const key = sectorKey(delta.q, delta.r);
@@ -706,6 +982,10 @@ export function hydrateSaveData(save: HeliosSaveData): HydratedSaveResult {
     if (delta.sightedPhenomena && delta.sightedPhenomena.length > 0) {
       restoredPhenomenonSightings[key] = [...delta.sightedPhenomena];
     }
+
+    if (delta.scannedBodyIds && delta.scannedBodyIds.length > 0) {
+      restoredScannedBodies[key] = [...delta.scannedBodyIds];
+    }
   }
 
   // Ensure current sector + adjacent hexes are discovered & deterministically generated
@@ -718,17 +998,55 @@ export function hydrateSaveData(save: HeliosSaveData): HydratedSaveResult {
     galaxyConfig,
   );
 
-  // Hydrate persisted sightings onto cached sectors
+  let restoredLogbook = sanitizeLogbook(save.logbook);
+
+  // Hydrate persisted sightings onto cached sectors & backfill migrated v0–v3 sightings into Logbook
   for (const [k, speciesList] of Object.entries(restoredBioSightings)) {
     const sec = nextSectors[k];
     if (sec) {
       nextSectors[k] = { ...sec, sightedSpecies: speciesList };
+      for (const sp of speciesList) {
+        const archId = getBioArchetypeId(sp);
+        if (!restoredLogbook[archId]) {
+          const res = recordLogbookDiscovery(restoredLogbook, {
+            archetypeId: archId,
+            bodyId: getBioScanTargetId(sec.key, sp),
+            bodyName: formatBioSpeciesName(sp),
+            sectorKey: sec.key,
+            sectorName: sec.name,
+            gridX: sec.gridX,
+            gridY: sec.gridY,
+            deposits: generateBioSpecimenDeposits(globalSeed, sec.key, sp),
+            timestamp: save.savedAt || Date.now(),
+          });
+          restoredLogbook = res.nextLogbook;
+        }
+      }
     }
   }
   for (const [k, phenList] of Object.entries(restoredPhenomenonSightings)) {
     const sec = nextSectors[k];
     if (sec) {
       nextSectors[k] = { ...sec, sightedPhenomena: phenList };
+      for (const ph of phenList) {
+        const archId = getPhenomenonArchetypeId(ph);
+        if (!restoredLogbook[archId]) {
+          const matched = sec.phenomena.find((p) => p.kind === ph);
+          const bodyId = matched?.id ?? `${sec.key}-phen-${ph}`;
+          const res = recordLogbookDiscovery(restoredLogbook, {
+            archetypeId: archId,
+            bodyId,
+            bodyName: matched?.name ?? formatPhenomenonKindName(ph),
+            sectorKey: sec.key,
+            sectorName: sec.name,
+            gridX: sec.gridX,
+            gridY: sec.gridY,
+            deposits: generatePhenomenonDeposits(globalSeed, bodyId, ph),
+            timestamp: save.savedAt || Date.now(),
+          });
+          restoredLogbook = res.nextLogbook;
+        }
+      }
     }
   }
 
@@ -817,11 +1135,15 @@ export function hydrateSaveData(save: HeliosSaveData): HydratedSaveResult {
     activeShipId: fleet.activeShipId,
     hangarShips: fleet.hangarShips,
     homeBase: restoredHomeBase,
+    outpostWarehouse: sanitizeWarehouseInventory(save.outpostWarehouse),
     sectors: nextSectors,
     discovery: nextDiscovery,
     bookmarks: restoredBookmarks,
     bioSightings: restoredBioSightings,
     phenomenonSightings: restoredPhenomenonSightings,
+    scannedBodies: restoredScannedBodies,
+    logbook: restoredLogbook,
+    scanner: createInitialScannerState(),
     ecology: restoredEcology,
     phenomenaState: restoredPhenomenaState,
     ship: {

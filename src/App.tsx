@@ -4,17 +4,27 @@
  */
 
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { Anchor, Flame, Zap } from 'lucide-react';
-import { renderUniverse } from './canvas/renderer';
+import { Flame, Package, Zap } from 'lucide-react';
+import {
+  getDockedOutpostScreenBounds,
+  renderUniverse,
+} from './canvas/renderer';
 import {
   AppDrawer,
   JoystickSide,
   RadarFilterKey,
 } from './components/AppDrawer';
+import { CargoModal } from './components/CargoModal';
+import { LogbookModal } from './components/LogbookModal';
 import { MinimapRadar } from './components/MinimapRadar';
 import { NewGalaxyModal } from './components/NewGalaxyModal';
+import { ScannerModal } from './components/ScannerModal';
 import { SectorChartModal } from './components/SectorChartModal';
-import { ShipyardModal } from './components/ShipyardModal';
+import {
+  OutpostTab,
+  ShipyardModal,
+  StorageTransferFeedback,
+} from './components/ShipyardModal';
 import { SystemMapModal } from './components/SystemMapModal';
 import { TitleScreen } from './components/TitleScreen';
 import { TouchControls } from './components/TouchControls';
@@ -32,6 +42,19 @@ import {
   undockShip,
   updateSimulation,
 } from './simulation/engine';
+import {
+  getInventoryItemDef,
+  jettisonShipCargoSlot,
+  loadDebugSampleCargo,
+  offloadAllShipCargoToWarehouse,
+  transferShipSlotToWarehouse,
+  transferWarehouseToShip,
+} from './simulation/inventory';
+import {
+  getInRangeScanSummary,
+  InRangeScanSummary,
+  triggerSensorPulse,
+} from './simulation/scanner';
 import { getActiveOwnedShip, getShipSpec } from './simulation/ships';
 import { spawnDebugBioNearShip } from './simulation/ecology';
 import { spawnDebugPhenomenaNearShip } from './simulation/phenomena';
@@ -49,11 +72,14 @@ import {
   formatPhenomenonKindName,
   sectorKey,
 } from './simulation/worldGen';
+import { applyUiThemeToDocument } from './simulation/themes';
 import {
   GalaxyConfig,
+  MiningExtractionStatus,
   NavigationWaypoint,
   RadarSettings,
   SavedOptions,
+  UiThemeId,
   UniverseState,
   WarpEvent,
 } from './types/universe';
@@ -64,6 +90,10 @@ interface CockpitSnapshot {
   cruiseActive: boolean;
   cruiseToggled: boolean;
   speed: number;
+  miningBeamActive: boolean;
+  miningExtractionStatus: MiningExtractionStatus;
+  cargoUsedSlots: number;
+  cargoMaxSlots: number;
   seed: string;
   orbitSyncPlanetName: string | null;
   isDocked: boolean;
@@ -71,6 +101,7 @@ interface CockpitSnapshot {
   thermalHeat: number;
   emInterferenceActive: boolean;
   flareShimmerIntensity: number;
+  scanSummary: InRangeScanSummary;
 }
 
 interface ToastMessage {
@@ -80,10 +111,16 @@ interface ToastMessage {
 }
 
 function buildCockpitSnapshot(state: UniverseState): CockpitSnapshot {
+  const activeShip = getActiveOwnedShip(state.hangarShips, state.activeShipId);
+  const activeSpec = getShipSpec(activeShip.hullType);
   return {
     cruiseActive: state.ship.cruiseActive,
     cruiseToggled: state.ship.cruiseToggled,
     speed: state.ship.speed,
+    miningBeamActive: state.ship.miningBeam.active,
+    miningExtractionStatus: state.ship.miningBeam.extractionStatus,
+    cargoUsedSlots: activeShip.cargo.length,
+    cargoMaxSlots: activeSpec.cargoSlots,
     seed: state.globalSeed,
     orbitSyncPlanetName: state.ship.orbitSyncPlanetName,
     isDocked: state.ship.isDocked,
@@ -91,6 +128,7 @@ function buildCockpitSnapshot(state: UniverseState): CockpitSnapshot {
     thermalHeat: state.ship.thermalHeat,
     emInterferenceActive: state.phenomenaState.emInterferenceActive,
     flareShimmerIntensity: state.phenomenaState.flareShimmerIntensity,
+    scanSummary: getInRangeScanSummary(state),
   };
 }
 
@@ -124,6 +162,7 @@ export default function App() {
   const universeRef = useRef<UniverseState>(initialLoadedRef.current.state);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const containerRef = useRef<HTMLDivElement | null>(null);
+  const outpostHitBtnRef = useRef<HTMLButtonElement | null>(null);
   const viewportSizeRef = useRef<{ width: number; height: number }>({
     width: typeof window !== 'undefined' ? window.innerWidth : 1280,
     height: typeof window !== 'undefined' ? window.innerHeight : 720,
@@ -137,6 +176,7 @@ export default function App() {
     keyY: 0,
     shiftBoostHeld: false,
     cruiseToggleQueued: false,
+    miningBeamHeld: false,
   });
 
   const [screen, setScreen] = useState<GameScreen>('TITLE_MENU');
@@ -148,6 +188,14 @@ export default function App() {
   );
   const [drawerOpen, setDrawerOpen] = useState<boolean>(false);
   const [shipyardOpen, setShipyardOpen] = useState<boolean>(false);
+  const [outpostInitialTab, setOutpostInitialTab] =
+    useState<OutpostTab>('SHIPYARD');
+  const [storageFeedback, setStorageFeedback] =
+    useState<StorageTransferFeedback | null>(null);
+  const storageFeedbackIdRef = useRef<number>(0);
+  const [scannerOpen, setScannerOpen] = useState<boolean>(false);
+  const [logbookOpen, setLogbookOpen] = useState<boolean>(false);
+  const [cargoOpen, setCargoOpen] = useState<boolean>(false);
   const [mapOpen, setMapOpen] = useState<boolean>(false);
   const [systemMapOpen, setSystemMapOpen] = useState<boolean>(false);
   const [galaxyModalOpen, setGalaxyModalOpen] = useState<boolean>(false);
@@ -165,6 +213,12 @@ export default function App() {
   );
   const [showEdgeIndicators, setShowEdgeIndicators] = useState<boolean>(
     initialLoadedRef.current.options.showEdgeIndicators,
+  );
+  const [showOrbitSyncIndicator, setShowOrbitSyncIndicator] = useState<boolean>(
+    initialLoadedRef.current.options.showOrbitSyncIndicator,
+  );
+  const [uiTheme, setUiTheme] = useState<UiThemeId>(
+    initialLoadedRef.current.options.uiTheme,
   );
   const [activeWaypoint, setActiveWaypoint] =
     useState<NavigationWaypoint | null>(universeRef.current.activeWaypoint);
@@ -188,6 +242,8 @@ export default function App() {
     showGridGuides,
     showOrbitalPaths,
     showEdgeIndicators,
+    showOrbitSyncIndicator,
+    uiTheme,
   };
 
   const autoSaverRef = useRef<ReturnType<typeof createDebouncedAutoSaver> | null>(
@@ -199,6 +255,11 @@ export default function App() {
       setHasSavedProgress(true);
     }, 350);
   }
+
+  // Apply active UI color theme to document root on mount and whenever changed
+  useEffect(() => {
+    applyUiThemeToDocument(uiTheme);
+  }, [uiTheme]);
 
   // Sync restored audio mute setting on mount
   useEffect(() => {
@@ -216,6 +277,12 @@ export default function App() {
   drawerOpenRef.current = drawerOpen;
   const shipyardOpenRef = useRef<boolean>(shipyardOpen);
   shipyardOpenRef.current = shipyardOpen;
+  const scannerOpenRef = useRef<boolean>(scannerOpen);
+  scannerOpenRef.current = scannerOpen;
+  const logbookOpenRef = useRef<boolean>(logbookOpen);
+  logbookOpenRef.current = logbookOpen;
+  const cargoOpenRef = useRef<boolean>(cargoOpen);
+  cargoOpenRef.current = cargoOpen;
   const mapOpenRef = useRef<boolean>(mapOpen);
   mapOpenRef.current = mapOpen;
   const systemMapOpenRef = useRef<boolean>(systemMapOpen);
@@ -234,11 +301,23 @@ export default function App() {
   const lastHandledPhenomenonSightingIdRef = useRef<number>(
     universeRef.current.lastPhenomenonSightingEvent?.id ?? 0,
   );
+  const lastHandledScanEventIdRef = useRef<number>(
+    universeRef.current.scanner.lastDiscoveryEvent?.id ?? 0,
+  );
   const lastAsteroidBumpRef = useRef<number>(
     universeRef.current.asteroidBumpCounter,
   );
   const lastBioPulseRef = useRef<number>(universeRef.current.bioPulseCounter);
   const lastEmPulseRef = useRef<number>(universeRef.current.emPulseCounter);
+  const lastHandledMiningHarvestIdRef = useRef<number>(
+    universeRef.current.lastMiningHarvestEvent?.id ?? 0,
+  );
+  const lastMiningDepletedRef = useRef<number>(
+    universeRef.current.miningNodeDepletedCounter,
+  );
+  const lastMiningCargoFullRef = useRef<number>(
+    universeRef.current.miningCargoFullCounter,
+  );
   const toastTimerRef = useRef<number | null>(null);
 
   const scheduleAutoSave = useCallback(
@@ -396,6 +475,20 @@ export default function App() {
     });
   }, [scheduleAutoSave]);
 
+  const handleToggleOrbitSyncIndicator = useCallback(() => {
+    spaceAudio.playUiTick();
+    setShowOrbitSyncIndicator((prev) => {
+      const next = !prev;
+      const nextOpts: SavedOptions = {
+        ...optionsRef.current,
+        showOrbitSyncIndicator: next,
+      };
+      optionsRef.current = nextOpts;
+      scheduleAutoSave(universeRef.current, nextOpts);
+      return next;
+    });
+  }, [scheduleAutoSave]);
+
   const handleChangeJoystickSide = useCallback(
     (side: JoystickSide) => {
       spaceAudio.playUiTick();
@@ -403,6 +496,21 @@ export default function App() {
       const nextOpts: SavedOptions = {
         ...optionsRef.current,
         joystickSide: side,
+      };
+      optionsRef.current = nextOpts;
+      scheduleAutoSave(universeRef.current, nextOpts);
+    },
+    [scheduleAutoSave],
+  );
+
+  const handleChangeUiTheme = useCallback(
+    (themeId: UiThemeId) => {
+      spaceAudio.playUiTick();
+      setUiTheme(themeId);
+      applyUiThemeToDocument(themeId);
+      const nextOpts: SavedOptions = {
+        ...optionsRef.current,
+        uiTheme: themeId,
       };
       optionsRef.current = nextOpts;
       scheduleAutoSave(universeRef.current, nextOpts);
@@ -491,11 +599,17 @@ export default function App() {
     );
   }, [scheduleAutoSave, showToast]);
 
-  const handleOpenShipyardFromDrawer = useCallback(() => {
+  const handleOpenShipyard = useCallback(() => {
+    if (!universeRef.current.ship.isDocked) return;
     spaceAudio.playUiTick();
     setDrawerOpen(false);
     setMapOpen(false);
     setSystemMapOpen(false);
+    setScannerOpen(false);
+    setLogbookOpen(false);
+    setCargoOpen(false);
+    setOutpostInitialTab('SHIPYARD');
+    setStorageFeedback(null);
     setOverlaySnapshot(universeRef.current);
     setShipyardOpen(true);
   }, []);
@@ -508,6 +622,7 @@ export default function App() {
 
       spaceAudio.playDocking(true);
       universeRef.current = updated;
+      setStorageFeedback(null);
       setOverlaySnapshot(updated);
       setCockpit(buildCockpitSnapshot(updated));
       scheduleAutoSave(updated);
@@ -539,6 +654,123 @@ export default function App() {
       universeRef.current = updated;
       setOverlaySnapshot(updated);
       scheduleAutoSave(updated);
+    },
+    [scheduleAutoSave],
+  );
+
+  const handleJettisonCargoSlot = useCallback(
+    (slotIndex: number) => {
+      const { nextState, droppedItemId, droppedQuantity } =
+        jettisonShipCargoSlot(universeRef.current, slotIndex);
+      if (!droppedItemId || droppedQuantity <= 0) return;
+
+      spaceAudio.playCargoJettison();
+      universeRef.current = nextState;
+      setOverlaySnapshot(nextState);
+      scheduleAutoSave(nextState);
+
+      const itemDef = getInventoryItemDef(droppedItemId);
+      showToast(
+        {
+          title: `JETTISONED · ${droppedQuantity}× ${(itemDef?.name ?? droppedItemId).toUpperCase()}`,
+          subtitle: 'Cargo bay vented into space',
+          tone: 'neutral',
+        },
+        2200,
+      );
+    },
+    [scheduleAutoSave, showToast],
+  );
+
+  const handleTransferShipToWarehouse = useCallback(
+    (
+      slotIndex: number,
+      quantity: number | 'ALL',
+      expectedItemId?: string,
+    ) => {
+      const { nextState, moved, itemId, newWarehouseQuantity } =
+        transferShipSlotToWarehouse(
+          universeRef.current,
+          slotIndex,
+          quantity,
+          expectedItemId,
+        );
+      if (moved <= 0 || !itemId) return;
+
+      spaceAudio.playCargoTransfer();
+      universeRef.current = nextState;
+      setOverlaySnapshot(nextState);
+      scheduleAutoSave(nextState);
+
+      const itemDef = getInventoryItemDef(itemId);
+      const itemName = itemDef?.name ?? itemId;
+      storageFeedbackIdRef.current += 1;
+      setStorageFeedback({
+        id: storageFeedbackIdRef.current,
+        direction: 'TO_WAREHOUSE',
+        headline: `Stored ${moved.toLocaleString('en-US')}× ${itemName} → Outpost Warehouse`,
+        detail: `${newWarehouseQuantity.toLocaleString('en-US')} ${itemName} now in warehouse`,
+      });
+    },
+    [scheduleAutoSave],
+  );
+
+  const handleOffloadAllToWarehouse = useCallback(() => {
+    const { nextState, totalMovedUnits, slotsCleared, totalWarehouseUnits } =
+      offloadAllShipCargoToWarehouse(universeRef.current);
+    if (totalMovedUnits <= 0) return;
+
+    spaceAudio.playCargoTransfer();
+    universeRef.current = nextState;
+    setOverlaySnapshot(nextState);
+    scheduleAutoSave(nextState);
+
+    storageFeedbackIdRef.current += 1;
+    setStorageFeedback({
+      id: storageFeedbackIdRef.current,
+      direction: 'TO_WAREHOUSE',
+      headline: `Offloaded ${totalMovedUnits.toLocaleString('en-US')} units → Outpost Warehouse`,
+      detail: `${slotsCleared} ${slotsCleared === 1 ? 'bay' : 'bays'} cleared · ${totalWarehouseUnits.toLocaleString('en-US')} total units in warehouse`,
+    });
+  }, [scheduleAutoSave]);
+
+  const handleTransferWarehouseToShip = useCallback(
+    (itemId: string, quantity: number | 'ALL') => {
+      const { nextState, moved, holdFull, remainingWarehouseQuantity } =
+        transferWarehouseToShip(universeRef.current, itemId, quantity);
+      const itemDef = getInventoryItemDef(itemId);
+      const itemName = itemDef?.name ?? itemId;
+
+      if (holdFull) {
+        spaceAudio.playUiTick();
+        storageFeedbackIdRef.current += 1;
+        setStorageFeedback({
+          id: storageFeedbackIdRef.current,
+          direction: 'HOLD_FULL',
+          headline: `Hold Full — could not load ${itemName}`,
+          detail: 'Store cargo or swap to a larger hull in the Shipyard tab',
+        });
+        return;
+      }
+      if (moved <= 0) return;
+
+      spaceAudio.playCargoTransfer();
+      universeRef.current = nextState;
+      setOverlaySnapshot(nextState);
+      scheduleAutoSave(nextState);
+
+      const activeShip = getActiveOwnedShip(
+        nextState.hangarShips,
+        nextState.activeShipId,
+      );
+      const maxSlots = getShipSpec(activeShip.hullType).cargoSlots;
+      storageFeedbackIdRef.current += 1;
+      setStorageFeedback({
+        id: storageFeedbackIdRef.current,
+        direction: 'TO_SHIP',
+        headline: `Loaded ${moved.toLocaleString('en-US')}× ${itemName} → ${activeShip.customName}`,
+        detail: `Hold ${activeShip.cargo.length}/${maxSlots} bays · ${remainingWarehouseQuantity.toLocaleString('en-US')} remaining in warehouse`,
+      });
     },
     [scheduleAutoSave],
   );
@@ -599,10 +831,17 @@ export default function App() {
         nextState.lastBioSightingEvent?.id ?? 0;
       lastHandledPhenomenonSightingIdRef.current =
         nextState.lastPhenomenonSightingEvent?.id ?? 0;
+      lastHandledScanEventIdRef.current =
+        nextState.scanner.lastDiscoveryEvent?.id ?? 0;
       lastAsteroidBumpRef.current = nextState.asteroidBumpCounter;
       lastBioPulseRef.current = nextState.bioPulseCounter;
       lastEmPulseRef.current = nextState.emPulseCounter;
+      lastHandledMiningHarvestIdRef.current =
+        nextState.lastMiningHarvestEvent?.id ?? 0;
+      lastMiningDepletedRef.current = nextState.miningNodeDepletedCounter;
+      lastMiningCargoFullRef.current = nextState.miningCargoFullCounter;
       inputRef.current.cruiseToggleQueued = false;
+      inputRef.current.miningBeamHeld = false;
 
       spaceAudio.setMuted(nextOptions.muted);
       spaceAudio.playLaunch();
@@ -611,6 +850,9 @@ export default function App() {
       setShowGridGuides(nextOptions.showGridGuides);
       setShowOrbitalPaths(nextOptions.showOrbitalPaths);
       setShowEdgeIndicators(nextOptions.showEdgeIndicators);
+      setShowOrbitSyncIndicator(nextOptions.showOrbitSyncIndicator);
+      setUiTheme(nextOptions.uiTheme);
+      applyUiThemeToDocument(nextOptions.uiTheme);
       setMuted(nextOptions.muted);
       setActiveWaypoint(nextState.activeWaypoint);
       setCockpit(buildCockpitSnapshot(nextState));
@@ -621,6 +863,9 @@ export default function App() {
       setMapOpen(false);
       setSystemMapOpen(false);
       setShipyardOpen(false);
+      setScannerOpen(false);
+      setLogbookOpen(false);
+      setCargoOpen(false);
 
       showToast(
         {
@@ -696,6 +941,12 @@ export default function App() {
 
   const handleOpenDrawer = useCallback(() => {
     spaceAudio.playUiTick();
+    setShipyardOpen(false);
+    setMapOpen(false);
+    setSystemMapOpen(false);
+    setScannerOpen(false);
+    setLogbookOpen(false);
+    setCargoOpen(false);
     setOverlaySnapshot(universeRef.current);
     setDrawerOpen(true);
   }, []);
@@ -705,11 +956,23 @@ export default function App() {
     setDrawerOpen(false);
   }, []);
 
+  const handleTriggerScan = useCallback(() => {
+    const prev = universeRef.current;
+    const next = triggerSensorPulse(prev);
+    if (next === prev) return;
+    universeRef.current = next;
+    spaceAudio.playSensorPulse();
+    setCockpit(buildCockpitSnapshot(next));
+  }, []);
+
   const handleToggleMap = useCallback(() => {
     spaceAudio.playUiTick();
     setDrawerOpen(false);
     setShipyardOpen(false);
     setSystemMapOpen(false);
+    setScannerOpen(false);
+    setLogbookOpen(false);
+    setCargoOpen(false);
     setMapOpen((prev) => {
       const next = !prev;
       if (next) {
@@ -724,6 +987,9 @@ export default function App() {
     setDrawerOpen(false);
     setShipyardOpen(false);
     setSystemMapOpen(false);
+    setScannerOpen(false);
+    setLogbookOpen(false);
+    setCargoOpen(false);
     setOverlaySnapshot(universeRef.current);
     setMapOpen(true);
   }, []);
@@ -733,8 +999,64 @@ export default function App() {
     setDrawerOpen(false);
     setShipyardOpen(false);
     setMapOpen(false);
+    setScannerOpen(false);
+    setLogbookOpen(false);
+    setCargoOpen(false);
     setOverlaySnapshot(universeRef.current);
     setSystemMapOpen(true);
+  }, []);
+
+  const handleOpenScannerFromDrawer = useCallback(() => {
+    spaceAudio.playUiTick();
+    setDrawerOpen(false);
+    setShipyardOpen(false);
+    setMapOpen(false);
+    setSystemMapOpen(false);
+    setLogbookOpen(false);
+    setCargoOpen(false);
+    setOverlaySnapshot(universeRef.current);
+    setScannerOpen(true);
+  }, []);
+
+  const handleOpenLogbookFromDrawer = useCallback(() => {
+    spaceAudio.playUiTick();
+    setDrawerOpen(false);
+    setShipyardOpen(false);
+    setMapOpen(false);
+    setSystemMapOpen(false);
+    setScannerOpen(false);
+    setCargoOpen(false);
+    setOverlaySnapshot(universeRef.current);
+    setLogbookOpen(true);
+  }, []);
+
+  const handleOpenCargoFromDrawer = useCallback(() => {
+    spaceAudio.playUiTick();
+    setDrawerOpen(false);
+    setShipyardOpen(false);
+    setMapOpen(false);
+    setSystemMapOpen(false);
+    setScannerOpen(false);
+    setLogbookOpen(false);
+    setOverlaySnapshot(universeRef.current);
+    setCargoOpen(true);
+  }, []);
+
+  const handleOpenStationStorageFromCargo = useCallback(() => {
+    if (!universeRef.current.ship.isDocked) return;
+    spaceAudio.playUiTick();
+    setCargoOpen(false);
+    setOutpostInitialTab('STORAGE');
+    setStorageFeedback(null);
+    setOverlaySnapshot(universeRef.current);
+    setShipyardOpen(true);
+  }, []);
+
+  const handleOpenLogbookFromScanner = useCallback(() => {
+    spaceAudio.playUiTick();
+    setScannerOpen(false);
+    setOverlaySnapshot(universeRef.current);
+    setLogbookOpen(true);
   }, []);
 
   const handleOpenSystemMapFromRadar = useCallback(() => {
@@ -742,6 +1064,9 @@ export default function App() {
     setDrawerOpen(false);
     setShipyardOpen(false);
     setMapOpen(false);
+    setScannerOpen(false);
+    setLogbookOpen(false);
+    setCargoOpen(false);
     setOverlaySnapshot(universeRef.current);
     setSystemMapOpen(true);
   }, []);
@@ -774,10 +1099,15 @@ export default function App() {
       lastHandledDockingEventIdRef.current = 0;
       lastHandledBioSightingIdRef.current = 0;
       lastHandledPhenomenonSightingIdRef.current = 0;
+      lastHandledScanEventIdRef.current = 0;
       lastAsteroidBumpRef.current = 0;
       lastBioPulseRef.current = 0;
       lastEmPulseRef.current = 0;
+      lastHandledMiningHarvestIdRef.current = 0;
+      lastMiningDepletedRef.current = 0;
+      lastMiningCargoFullRef.current = 0;
       inputRef.current.cruiseToggleQueued = false;
+      inputRef.current.miningBeamHeld = false;
       const savedAt = saveGameToStorage(fresh, optionsRef.current);
       setLastSavedAt(savedAt);
       setHasSavedProgress(false);
@@ -787,6 +1117,9 @@ export default function App() {
       setGalaxyModalOpen(false);
       setDrawerOpen(false);
       setShipyardOpen(false);
+      setScannerOpen(false);
+      setLogbookOpen(false);
+      setCargoOpen(false);
       if (launchIntoFlight) {
         setMapOpen(false);
         setSystemMapOpen(false);
@@ -811,19 +1144,6 @@ export default function App() {
       }
     },
     [showToast, beginFlightTransition],
-  );
-
-  const applyNewUniverseSeed = useCallback(
-    (newSeed: string) => {
-      applyGalaxyConfig(
-        {
-          ...universeRef.current.galaxyConfig,
-          seed: newSeed,
-        },
-        false,
-      );
-    },
-    [applyGalaxyConfig],
   );
 
   const handleOpenNewGalaxyModal = useCallback(() => {
@@ -889,6 +1209,37 @@ export default function App() {
     );
   }, [showToast]);
 
+  const handleDebugLoadSampleCargo = useCallback(() => {
+    const { nextState, addedUnits, slotsUsed, maxSlots } = loadDebugSampleCargo(
+      universeRef.current,
+    );
+    universeRef.current = nextState;
+    setOverlaySnapshot(nextState);
+    setDrawerOpen(false);
+    if (addedUnits > 0) {
+      spaceAudio.playCargoTransfer();
+      scheduleAutoSave(nextState);
+      showToast(
+        {
+          title: `SAMPLE CARGO LOADED · +${addedUnits} UNITS`,
+          subtitle: `Hold now at ${slotsUsed} / ${maxSlots} bays · Open Cargo or dock to offload`,
+          tone: 'info',
+        },
+        3000,
+      );
+    } else {
+      spaceAudio.playUiTick();
+      showToast(
+        {
+          title: 'CARGO HOLD AT CAPACITY',
+          subtitle: `All ${slotsUsed} / ${maxSlots} bays occupied · Jettison or offload at Outpost`,
+          tone: 'warning',
+        },
+        2600,
+      );
+    }
+  }, [scheduleAutoSave, showToast]);
+
   const handleJoystickVector = useCallback((x: number, y: number) => {
     inputRef.current.joyX = x;
     inputRef.current.joyY = y;
@@ -901,6 +1252,10 @@ export default function App() {
 
   const handleShiftBoostChange = useCallback((held: boolean) => {
     inputRef.current.shiftBoostHeld = held;
+  }, []);
+
+  const handleMiningBeamChange = useCallback((held: boolean) => {
+    inputRef.current.miningBeamHeld = held;
   }, []);
 
   // Enter / Space shortcut to start from Title Screen (paused while galaxy modal is open)
@@ -1021,10 +1376,14 @@ export default function App() {
 
       const isPlaying = screenRef.current === 'PLAYING';
       const systemMapActive = systemMapOpenRef.current;
+      const scannerActive = scannerOpenRef.current;
       const overlayActive =
         mapOpenRef.current ||
         drawerOpenRef.current ||
         shipyardOpenRef.current ||
+        scannerActive ||
+        logbookOpenRef.current ||
+        cargoOpenRef.current ||
         systemMapActive ||
         galaxyModalOpenRef.current;
       const controlsActive = isPlaying && !overlayActive;
@@ -1043,20 +1402,30 @@ export default function App() {
       }
 
       let nextState: UniverseState;
-      if (!isPlaying || systemMapActive) {
-        // Keep planetary & lunar orbits alive during Title Showcase, Glide Transition, and System Map
-        // while keeping the player's ship parked safely at its saved coordinates
+      if (!isPlaying || systemMapActive || scannerActive) {
+        // Keep planetary orbits and active sensor pulse waves alive during Title Showcase,
+        // Glide Transition, System Map, and Scanner App while keeping the ship parked safely
         nextState = advanceWorldTimeOnly(universeRef.current, dt);
+      } else if (overlayActive) {
+        // Pause simulation cleanly without churning UniverseState object references
+        // while Station Storage, Shipyard, Cargo, Logbook, or Star Chart overlays are active
+        nextState = universeRef.current;
       } else {
-        const effectiveDt = overlayActive ? 0 : dt;
-        nextState = updateSimulation(universeRef.current, effectiveDt, {
+        nextState = updateSimulation(universeRef.current, dt, {
           moveX,
           moveY,
           shiftBoostHeld: controlsActive && inp.shiftBoostHeld,
           cruiseToggleJustPressed,
+          miningBeamHeld: controlsActive && inp.miningBeamHeld,
         });
       }
       universeRef.current = nextState;
+
+      // Sync continuous Mining Beam industrial plasma audio
+      spaceAudio.setMiningBeamAudio(
+        controlsActive && nextState.ship.miningBeam.active,
+        nextState.ship.miningBeam.hasImpact,
+      );
 
       // Physical asteroid belt deflection feedback
       if (nextState.asteroidBumpCounter !== lastAsteroidBumpRef.current) {
@@ -1074,6 +1443,45 @@ export default function App() {
       if (nextState.emPulseCounter !== lastEmPulseRef.current) {
         lastEmPulseRef.current = nextState.emPulseCounter;
         spaceAudio.playEmPulse();
+      }
+
+      // Mining extraction cycle harvest feedback, live hold sync & auto-save
+      const harvestEvt = nextState.lastMiningHarvestEvent;
+      if (
+        harvestEvt &&
+        harvestEvt.id !== lastHandledMiningHarvestIdRef.current
+      ) {
+        lastHandledMiningHarvestIdRef.current = harvestEvt.id;
+        spaceAudio.playMiningHarvest();
+        scheduleAutoSave(nextState);
+        setCockpit(buildCockpitSnapshot(nextState));
+        setOverlaySnapshot(nextState);
+      }
+
+      // Mineral asteroid node depletion audio feedback
+      if (nextState.miningNodeDepletedCounter !== lastMiningDepletedRef.current) {
+        lastMiningDepletedRef.current = nextState.miningNodeDepletedCounter;
+        spaceAudio.playAsteroidDepleted();
+      }
+
+      // Active ship Cargo Hold full warning feedback
+      if (nextState.miningCargoFullCounter !== lastMiningCargoFullRef.current) {
+        lastMiningCargoFullRef.current = nextState.miningCargoFullCounter;
+        spaceAudio.playCargoHoldFull();
+        const activeShip = getActiveOwnedShip(
+          nextState.hangarShips,
+          nextState.activeShipId,
+        );
+        const activeSpec = getShipSpec(activeShip.hullType);
+        setCockpit(buildCockpitSnapshot(nextState));
+        showToast(
+          {
+            title: 'CARGO HOLD FULL',
+            subtitle: `${activeShip.cargo.length} / ${activeSpec.cargoSlots} bays full · Return to Home Outpost to offload`,
+            tone: 'warning',
+          },
+          2700,
+        );
       }
 
       // First-time rare cosmic phenomenon sighting (proximity scan)
@@ -1111,6 +1519,26 @@ export default function App() {
         );
       }
 
+      // Sensor pulse target discovery & Logbook catalog entry feedback
+      const scanEvt = nextState.scanner.lastDiscoveryEvent;
+      if (scanEvt && scanEvt.id !== lastHandledScanEventIdRef.current) {
+        lastHandledScanEventIdRef.current = scanEvt.id;
+        spaceAudio.playScanLock(scanEvt.isNewLogbookEntry);
+        scheduleAutoSave(nextState);
+        setCockpit(buildCockpitSnapshot(nextState));
+        setOverlaySnapshot(nextState);
+        showToast(
+          {
+            title: scanEvt.isNewLogbookEntry
+              ? `NEW LOGBOOK ENTRY · ${scanEvt.targetName.toUpperCase()}`
+              : `SCANNED · ${scanEvt.targetName.toUpperCase()}`,
+            subtitle: scanEvt.summaryLine,
+            tone: 'info',
+          },
+          3000,
+        );
+      }
+
       // Handle Frontier Outpost docking / undocking state transitions
       const dockEvt = nextState.lastDockingEvent;
       if (dockEvt && dockEvt.id !== lastHandledDockingEventIdRef.current) {
@@ -1119,11 +1547,14 @@ export default function App() {
         scheduleAutoSave(nextState);
         setCockpit(buildCockpitSnapshot(nextState));
         setOverlaySnapshot(nextState);
+        if (!dockEvt.docked) {
+          setShipyardOpen(false);
+        }
         showToast(
           dockEvt.docked
             ? {
                 title: `DOCKED · ${dockEvt.stationName.toUpperCase()}`,
-                subtitle: 'Station-keeping engaged · Open Ship OS for Shipyard',
+                subtitle: 'Station-keeping engaged · Tap Outpost for Shipyard & Storage',
                 tone: 'info',
               }
             : {
@@ -1164,6 +1595,25 @@ export default function App() {
             showOrbitalPaths: optionsRef.current.showOrbitalPaths,
             showEdgeIndicators: optionsRef.current.showEdgeIndicators,
           });
+
+          // Keep the interactive Frontier Outpost hit-target synced to its live screen position while docked
+          const outpostBtn = outpostHitBtnRef.current;
+          if (outpostBtn) {
+            const bounds =
+              controlsActive && nextState.ship.isDocked
+                ? getDockedOutpostScreenBounds(nextState, width, height)
+                : null;
+            if (bounds) {
+              const size = Math.round(bounds.radius * 2);
+              outpostBtn.style.width = `${size}px`;
+              outpostBtn.style.height = `${size}px`;
+              outpostBtn.style.transform = `translate3d(${Math.round(bounds.x - bounds.radius)}px, ${Math.round(bounds.y - bounds.radius)}px, 0)`;
+              outpostBtn.style.pointerEvents = 'auto';
+            } else {
+              outpostBtn.style.transform = 'translate3d(-9999px, -9999px, 0)';
+              outpostBtn.style.pointerEvents = 'none';
+            }
+          }
         }
       }
 
@@ -1186,6 +1636,7 @@ export default function App() {
     rafId = window.requestAnimationFrame(tick);
     return () => {
       window.cancelAnimationFrame(rafId);
+      spaceAudio.setMiningBeamAudio(false, false);
       if (toastTimerRef.current !== null) {
         window.clearTimeout(toastTimerRef.current);
       }
@@ -1201,7 +1652,7 @@ export default function App() {
   return (
     <div
       ref={containerRef}
-      className="relative w-screen h-dvh overflow-hidden bg-[#050811] select-none touch-none"
+      className="relative w-screen h-dvh overflow-hidden bg-ui-inset select-none touch-none"
     >
       {/* Isolated Full-Viewport Canvas */}
       <canvas
@@ -1237,6 +1688,9 @@ export default function App() {
             !systemMapOpen &&
             !drawerOpen &&
             !shipyardOpen &&
+            !scannerOpen &&
+            !logbookOpen &&
+            !cargoOpen &&
             !galaxyModalOpen && (
               <MinimapRadar
                 getLiveState={getLiveState}
@@ -1248,29 +1702,61 @@ export default function App() {
               />
             )}
 
-          {/* Top-Right Subtle Flight Status Indicators (Docked / Orbit Sync, Thermal Corona, Solar Flare, EM) */}
+          {/* Direct In-World Tappable Frontier Outpost Target When Docked */}
+          {cockpit.isDocked &&
+            cockpit.dockedStationName &&
+            !mapOpen &&
+            !systemMapOpen &&
+            !drawerOpen &&
+            !shipyardOpen &&
+            !scannerOpen &&
+            !logbookOpen &&
+            !cargoOpen &&
+            !galaxyModalOpen && (
+              <button
+                ref={outpostHitBtnRef}
+                type="button"
+                onPointerDown={(e) => e.stopPropagation()}
+                onClick={handleOpenShipyard}
+                aria-label={`Open Home Outpost at ${cockpit.dockedStationName}`}
+                className="fixed top-0 left-0 z-22 rounded-full bg-transparent cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400/90"
+                style={{
+                  transform: 'translate3d(-9999px, -9999px, 0)',
+                  pointerEvents: 'none',
+                }}
+              />
+            )}
+
+          {/* Top-Right Flight Status Indicators (stacked cleanly below the top-right Cruise pill) */}
           {!mapOpen &&
             !systemMapOpen &&
             !drawerOpen &&
             !shipyardOpen &&
+            !scannerOpen &&
+            !logbookOpen &&
+            !cargoOpen &&
             !galaxyModalOpen && (
-            <div className="fixed top-3.5 right-3.5 sm:top-4 sm:right-5 z-25 pointer-events-none flex flex-col items-end gap-1.5">
-              {cockpit.isDocked && cockpit.dockedStationName ? (
-                <div className="px-2.5 py-1 rounded-md border border-emerald-400/55 bg-[#061A1C]/88 font-mono text-[10px] sm:text-[11px] text-emerald-200 tracking-wide flex items-center gap-1.5 whitespace-nowrap">
-                  <Anchor className="w-3 h-3 text-emerald-300 shrink-0" />
-                  DOCKED: {cockpit.dockedStationName}
-                </div>
-              ) : cockpit.orbitSyncPlanetName ? (
+            <div className="fixed top-[max(4.15rem,calc(env(safe-area-inset-top,14px)+54px))] right-3.5 sm:right-5 z-25 pointer-events-none flex flex-col items-end gap-1.5">
+              {showOrbitSyncIndicator &&
+                !cockpit.isDocked &&
+                cockpit.orbitSyncPlanetName && (
                 <div className="px-2.5 py-1 rounded-md border border-emerald-500/40 bg-[#06151C]/80 font-mono text-[10px] sm:text-[11px] text-emerald-300 tracking-wide flex items-center gap-1.5 whitespace-nowrap">
                   <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse shrink-0" />
                   ORBIT SYNC: {cockpit.orbitSyncPlanetName}
                 </div>
-              ) : null}
+              )}
 
               {cockpit.emInterferenceActive && !radarSettings.enabled && (
                 <div className="px-2.5 py-1 rounded-md border border-violet-400/65 bg-[#120924]/88 font-mono text-[10px] sm:text-[11px] text-violet-200 tracking-wide flex items-center gap-1.5 whitespace-nowrap animate-pulse">
                   <Zap className="w-3.5 h-3.5 text-violet-300 shrink-0" />
                   EM INTERFERENCE
+                </div>
+              )}
+
+              {cockpit.miningExtractionStatus === 'CARGO_FULL' && (
+                <div className="px-2.5 py-1 rounded-md border border-rose-400/65 bg-[#230B14]/88 font-mono text-[10px] sm:text-[11px] text-rose-200 tracking-wide flex items-center gap-1.5 whitespace-nowrap tabular-nums">
+                  <Package className="w-3.5 h-3.5 text-rose-300 shrink-0" />
+                  CARGO HOLD FULL · {cockpit.cargoUsedSlots}/{cockpit.cargoMaxSlots}
                 </div>
               )}
 
@@ -1304,7 +1790,7 @@ export default function App() {
                     ? 'border-amber-500/60 bg-[#1A1207]/95 text-amber-200'
                     : toast.tone === 'info'
                       ? 'border-sky-400/50 bg-[#071529]/95 text-sky-100'
-                      : 'border-slate-700/90 bg-[#0B1222]/95 text-slate-200'
+                      : 'border-slate-700/90 bg-ui-card/95 text-slate-200'
                 }`}
               >
                 <div className="font-mono text-xs font-medium tracking-wide whitespace-nowrap tabular-nums">
@@ -1333,17 +1819,25 @@ export default function App() {
               !mapOpen &&
               !drawerOpen &&
               !shipyardOpen &&
+              !scannerOpen &&
+              !logbookOpen &&
+              !cargoOpen &&
               !systemMapOpen &&
               !galaxyModalOpen
             }
             joystickSide={joystickSide}
+            isDocked={cockpit.isDocked}
             cruiseActive={cockpit.cruiseActive}
             cruiseToggled={cockpit.cruiseToggled}
             speed={cockpit.speed}
+            miningBeamActive={cockpit.miningBeamActive}
+            scanSummary={cockpit.scanSummary}
             onJoystickVector={handleJoystickVector}
             onKeyboardVector={handleKeyboardVector}
             onShiftBoostChange={handleShiftBoostChange}
+            onMiningBeamChange={handleMiningBeamChange}
             onToggleCruise={handleToggleCruise}
+            onTriggerScan={handleTriggerScan}
             onOpenDrawer={handleOpenDrawer}
             onToggleMap={handleToggleMap}
           />
@@ -1358,41 +1852,90 @@ export default function App() {
             showGridGuides={showGridGuides}
             showOrbitalPaths={showOrbitalPaths}
             showEdgeIndicators={showEdgeIndicators}
+            showOrbitSyncIndicator={showOrbitSyncIndicator}
+            uiTheme={uiTheme}
             muted={muted}
             lastSavedAt={lastSavedAt}
+            unscannedInRangeCount={cockpit.scanSummary.unscannedInRangeCount}
             onClose={handleCloseDrawer}
             onOpenStarChart={handleOpenStarChartFromDrawer}
             onOpenSystemMap={handleOpenSystemMapFromDrawer}
+            onOpenScanner={handleOpenScannerFromDrawer}
+            onOpenLogbook={handleOpenLogbookFromDrawer}
+            onOpenCargo={handleOpenCargoFromDrawer}
             onSetWaypoint={handleSetWaypoint}
             onSetHomeBase={handleSetHomeBase}
             onRenameHomeBase={handleRenameHomeBase}
             onUndock={handleUndock}
-            onOpenShipyard={handleOpenShipyardFromDrawer}
             onChangeJoystickSide={handleChangeJoystickSide}
+            onChangeUiTheme={handleChangeUiTheme}
             onToggleMinimap={handleToggleMinimap}
             onToggleRadarFilter={handleToggleRadarFilter}
             onToggleGridGuides={handleToggleGridGuides}
             onToggleOrbitalPaths={handleToggleOrbitalPaths}
             onToggleEdgeIndicators={handleToggleEdgeIndicators}
+            onToggleOrbitSyncIndicator={handleToggleOrbitSyncIndicator}
             onToggleMute={handleToggleMute}
             onExportSave={handleExportSave}
             onImportSave={handleImportSave}
             onOpenNewGalaxyModal={handleOpenNewGalaxyModal}
             onDebugSpawnBioNearShip={handleDebugSpawnBioNearShip}
             onDebugSpawnPhenomenaNearShip={handleDebugSpawnPhenomenaNearShip}
+            onDebugLoadSampleCargo={handleDebugLoadSampleCargo}
             onOfflineSubsystemTap={handleOfflineSubsystemTap}
           />
 
-          {/* Shipyard Fleet Hangar & Remote Fleet Telemetry Modal */}
-          <ShipyardModal
-            isOpen={shipyardOpen}
+          {/* Ship OS Scanner App Modal */}
+          <ScannerModal
+            isOpen={scannerOpen}
+            getLiveState={getLiveState}
+            onClose={() => {
+              spaceAudio.playUiTick();
+              setScannerOpen(false);
+            }}
+            onTriggerPulse={handleTriggerScan}
+            onSetWaypoint={handleSetWaypoint}
+            onOpenLogbook={handleOpenLogbookFromScanner}
+          />
+
+          {/* Ship OS Galactic Logbook Field Guide Modal */}
+          <LogbookModal
+            isOpen={logbookOpen}
             state={overlaySnapshot}
             onClose={() => {
               spaceAudio.playUiTick();
+              setLogbookOpen(false);
+            }}
+          />
+
+          {/* Ship OS Onboard Cargo Hold Modal */}
+          <CargoModal
+            isOpen={cargoOpen}
+            state={overlaySnapshot}
+            onClose={() => {
+              spaceAudio.playUiTick();
+              setCargoOpen(false);
+            }}
+            onJettisonSlot={handleJettisonCargoSlot}
+            onOpenStationStorage={handleOpenStationStorageFromCargo}
+          />
+
+          {/* Home Outpost Console: Shipyard Hangar & Station Storage Warehouse */}
+          <ShipyardModal
+            isOpen={shipyardOpen}
+            initialTab={outpostInitialTab}
+            state={overlaySnapshot}
+            lastTransferFeedback={storageFeedback}
+            onClose={() => {
+              spaceAudio.playUiTick();
+              setStorageFeedback(null);
               setShipyardOpen(false);
             }}
             onBoardShip={handleBoardShip}
             onRenameShip={handleRenameShip}
+            onTransferShipToWarehouse={handleTransferShipToWarehouse}
+            onOffloadAllToWarehouse={handleOffloadAllToWarehouse}
+            onTransferWarehouseToShip={handleTransferWarehouseToShip}
             onUndock={handleUndock}
           />
 
@@ -1422,8 +1965,6 @@ export default function App() {
               spaceAudio.playUiTick();
               setMapOpen(false);
             }}
-            onGenerateNewSeed={handleOpenNewGalaxyModal}
-            onApplyCustomSeed={applyNewUniverseSeed}
             onToggleBookmark={handleToggleBookmark}
             onSetHomeBase={handleSetHomeBase}
             onRenameHomeBase={handleRenameHomeBase}

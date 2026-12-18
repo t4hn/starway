@@ -87,7 +87,7 @@ export const TitleScreen: React.FC<TitleScreenProps> = ({
           type="button"
           onClick={onToggleMute}
           aria-label={muted ? 'Unmute audio' : 'Mute audio'}
-          className="w-11 h-11 rounded-xl border border-slate-700/65 bg-[#081122]/60 backdrop-blur-md hover:bg-[#10203A]/75 hover:border-slate-500/75 active:scale-[0.97] text-slate-200 flex items-center justify-center transition-all duration-150 cursor-pointer shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400/80"
+          className="w-11 h-11 rounded-xl border border-slate-700/65 bg-ui-header/60 backdrop-blur-md hover:bg-ui-hover/75 hover:border-slate-500/75 active:scale-[0.97] text-slate-200 flex items-center justify-center transition-all duration-150 cursor-pointer shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400/80"
         >
           {muted ? (
             <VolumeX className="w-4 h-4 text-slate-400" />
@@ -126,7 +126,7 @@ export const TitleScreen: React.FC<TitleScreenProps> = ({
               type="button"
               onClick={onLaunch}
               disabled={isTransitioning}
-              className="group w-full min-h-[60px] px-5 py-3 rounded-xl border border-sky-400/55 bg-[#0A1830]/72 backdrop-blur-md hover:bg-[#11264A]/84 hover:border-sky-300/80 active:scale-[0.985] transition-all duration-150 cursor-pointer flex flex-col items-center justify-center gap-1 shadow-[0_0_30px_rgba(56,189,248,0.12)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400"
+              className="group w-full min-h-[60px] px-5 py-3 rounded-xl border border-sky-400/55 bg-ui-band/72 backdrop-blur-md hover:bg-ui-accent-bg/84 hover:border-sky-300/80 active:scale-[0.985] transition-all duration-150 cursor-pointer flex flex-col items-center justify-center gap-1 shadow-[0_0_30px_rgba(56,189,248,0.12)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400"
             >
               <span className="font-display text-sm sm:text-[15px] font-semibold tracking-[0.18em] uppercase text-slate-50 whitespace-nowrap pl-[0.18em]">
                 {hasSavedProgress ? 'CONTINUE EXPEDITION' : 'BEGIN EXPEDITION'}
@@ -141,7 +141,7 @@ export const TitleScreen: React.FC<TitleScreenProps> = ({
               type="button"
               onClick={onOpenNewGalaxy}
               disabled={isTransitioning}
-              className="w-full min-h-[48px] px-5 py-3 rounded-xl border border-slate-700/70 bg-[#081122]/64 backdrop-blur-md hover:bg-[#10203B]/80 hover:border-slate-500/80 active:scale-[0.985] transition-all duration-150 cursor-pointer flex items-center justify-center focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400/80"
+              className="w-full min-h-[48px] px-5 py-3 rounded-xl border border-slate-700/70 bg-ui-header/64 backdrop-blur-md hover:bg-ui-hover/80 hover:border-slate-500/80 active:scale-[0.985] transition-all duration-150 cursor-pointer flex items-center justify-center focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400/80"
             >
               <span className="font-display text-xs sm:text-[13px] font-medium tracking-[0.18em] uppercase text-slate-200 whitespace-nowrap pl-[0.18em]">
                 NEW GALAXY
@@ -156,7 +156,7 @@ export const TitleScreen: React.FC<TitleScreenProps> = ({
                 fileInputRef.current?.click();
               }}
               disabled={isTransitioning}
-              className="w-full min-h-[48px] px-5 py-3 rounded-xl border border-slate-700/60 bg-[#070F1E]/58 backdrop-blur-md hover:bg-[#0F1E37]/76 hover:border-slate-500/75 active:scale-[0.985] transition-all duration-150 cursor-pointer flex items-center justify-center focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400/80"
+              className="w-full min-h-[48px] px-5 py-3 rounded-xl border border-slate-700/60 bg-ui-base/58 backdrop-blur-md hover:bg-ui-control/76 hover:border-slate-500/75 active:scale-[0.985] transition-all duration-150 cursor-pointer flex items-center justify-center focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400/80"
             >
               <span className="font-display text-xs sm:text-[13px] font-medium tracking-[0.18em] uppercase text-slate-300 whitespace-nowrap pl-[0.18em]">
                 IMPORT / DATA

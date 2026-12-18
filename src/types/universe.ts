@@ -105,6 +105,13 @@ export interface DockingEvent {
   stationName: string;
 }
 
+export type UiThemeId =
+  | 'void_cobalt'
+  | 'obsidian_emerald'
+  | 'graphite_amber'
+  | 'abyssal_crimson'
+  | 'astral_violet';
+
 export interface SavedOptions {
   joystickSide: JoystickSide;
   radar: RadarSettings;
@@ -112,6 +119,194 @@ export interface SavedOptions {
   showGridGuides: boolean;
   showOrbitalPaths: boolean;
   showEdgeIndicators: boolean;
+  showOrbitSyncIndicator: boolean;
+  uiTheme: UiThemeId;
+}
+
+export type ResourceCategory =
+  | 'RAW_ORE'
+  | 'VOLATILE_GAS'
+  | 'ICE'
+  | 'EXOTIC_MATTER'
+  | 'XENOBIOLOGY';
+
+export type ResourceRarity = 'COMMON' | 'UNCOMMON' | 'RARE' | 'EXOTIC';
+
+export type ResourceId =
+  | 'iron_ore'
+  | 'copper_ore'
+  | 'aluminium_ore'
+  | 'nickel_ore'
+  | 'titanium_ore'
+  | 'gold_ore'
+  | 'platinum_ore'
+  | 'uranium_ore'
+  | 'water_ice'
+  | 'ammonia_ice'
+  | 'methane_ice'
+  | 'hydrogen'
+  | 'helium'
+  | 'quantum_crystal'
+  | 'void_matter'
+  | 'leviathan_spores'
+  | 'manta_scale'
+  | 'hive_resin'
+  | 'aether_gel';
+
+export type DepositRichness = 'TRACE' | 'MODERATE' | 'RICH';
+
+export interface ResourceDefinition {
+  id: ResourceId;
+  name: string;
+  shortCode: string;
+  category: ResourceCategory;
+  rarity: ResourceRarity;
+  /** Cargo volume per unit in m³. */
+  unitVolume: number;
+  /** Maximum units per stack slot in a ship cargo bay. */
+  maxStackSize: number;
+  accentColor: string;
+  description: string;
+}
+
+export interface ResourceDeposit {
+  resourceId: ResourceId;
+  richness: DepositRichness;
+}
+
+export type InventoryItemCategory =
+  | ResourceCategory
+  | 'SALVAGE'
+  | 'SHIP_MODULE';
+
+export interface CargoSlotStack {
+  itemId: string;
+  quantity: number;
+}
+
+export type WarehouseInventory = Record<string, number>;
+
+export type ScanTargetKind =
+  | 'STAR'
+  | 'PLANET'
+  | 'MOON'
+  | 'ASTEROID_BELT'
+  | 'POI'
+  | 'COMET'
+  | 'PHENOMENON'
+  | 'BIO';
+
+export type LogbookCategory =
+  | 'STARS_REMNANTS'
+  | 'WORLDS_BELTS'
+  | 'COSMIC_PHENOMENA'
+  | 'SPACEBORNE_LIFE';
+
+export type LogbookArchetypeId =
+  | 'STAR_O'
+  | 'STAR_B'
+  | 'STAR_A'
+  | 'STAR_F'
+  | 'STAR_G'
+  | 'STAR_K'
+  | 'STAR_M'
+  | 'STAR_WHITE_DWARF'
+  | 'STAR_NEUTRON_STAR'
+  | 'STAR_BLACK_HOLE'
+  | 'PLANET_VOLCANIC'
+  | 'PLANET_SCORCHED'
+  | 'PLANET_ARID'
+  | 'PLANET_TERRAN'
+  | 'PLANET_OCEANIC'
+  | 'PLANET_GAS_GIANT'
+  | 'PLANET_ICE_GIANT'
+  | 'PLANET_FROZEN'
+  | 'BODY_MOON'
+  | 'BODY_ASTEROID_BELT'
+  | 'POI_ROGUE_PLANET'
+  | 'POI_COMET_CLUSTER'
+  | 'POI_DENSE_NEBULA_POCKET'
+  | 'PHEN_SUPERNOVA_REMNANT'
+  | 'PHEN_MAGNETAR'
+  | 'PHEN_ION_STORM'
+  | 'PHEN_PROTO_PLANETARY_DISK'
+  | 'PHEN_ECCENTRIC_COMET'
+  | 'BIO_VOID_LEVIATHAN'
+  | 'BIO_CORONA_MANTA'
+  | 'BIO_ASTEROID_SWARMER'
+  | 'BIO_AETHER_JELLY';
+
+export interface ProspectedSiteRecord {
+  bodyId: string;
+  bodyName: string;
+  sectorKey: string;
+  sectorName: string;
+  gridX: number;
+  gridY: number;
+  deposits: ResourceDeposit[];
+  scannedAt: number;
+}
+
+export interface LogbookEntry {
+  archetypeId: LogbookArchetypeId;
+  category: LogbookCategory;
+  firstDiscoveredAt: number;
+  firstSectorKey: string;
+  firstSectorName: string;
+  firstGridX: number;
+  firstGridY: number;
+  firstBodyName: string;
+  scanCount: number;
+  /** Prospected sites for locating rich deposits later (capped compactly). */
+  prospectedSites: ProspectedSiteRecord[];
+}
+
+export interface ScannerPulseWave {
+  id: number;
+  originX: number;
+  originY: number;
+  radius: number;
+  maxRadius: number;
+  speed: number;
+  age: number;
+  duration: number;
+  /** Target IDs already analyzed by this wave so each target triggers once as the ring crosses it. */
+  analyzedTargetIds: string[];
+}
+
+export interface ScanHighlightBracket {
+  id: string;
+  targetId: string;
+  targetKind: ScanTargetKind;
+  label: string;
+  subtitle: string;
+  accentColor: string;
+  /** Fallback world coordinates if body is static (e.g., belt point or POI). */
+  fallbackX: number;
+  fallbackY: number;
+  fallbackRadius: number;
+  age: number;
+  duration: number;
+  isNewArchetype: boolean;
+}
+
+export interface ScanDiscoveryEvent {
+  id: number;
+  targetId: string;
+  targetKind: ScanTargetKind;
+  targetName: string;
+  classification: string;
+  summaryLine: string;
+  isNewLogbookEntry: boolean;
+  deposits: ResourceDeposit[];
+}
+
+export interface ScannerRuntimeState {
+  activePulses: ScannerPulseWave[];
+  highlights: ScanHighlightBracket[];
+  pulseCooldown: number;
+  lastDiscoveryEvent: ScanDiscoveryEvent | null;
+  pulseCounter: number;
 }
 
 export interface SavedSectorDelta {
@@ -124,6 +319,7 @@ export interface SavedSectorDelta {
   };
   sightedSpecies?: BioSpeciesKind[];
   sightedPhenomena?: CosmicPhenomenonKind[];
+  scannedBodyIds?: string[];
 }
 
 export type ShipHullType =
@@ -169,12 +365,15 @@ export interface ShipSpec {
   radarRangeMultiplier: number;
   /** Scales proximity sighting radius for spaceborne life & cosmic phenomena. */
   sightingRangeMultiplier: number;
+  /** Number of discrete onboard cargo slots for this hull class. */
+  cargoSlots: number;
   thrusterPorts: readonly ThrusterPort[];
   /** Normalized 0..100 ratings for Shipyard comparison bars. */
   statRatings: {
     maneuverability: number;
     cruiseSpeed: number;
     sensorRange: number;
+    cargoCapacity: number;
   };
 }
 
@@ -184,6 +383,8 @@ export interface OwnedShip {
   customName: string;
   /** Cumulative flight distance logged in world units (u). */
   totalDistanceFlown: number;
+  /** Individual slot-based onboard cargo hold retained per vessel across ship swaps. */
+  cargo: CargoSlotStack[];
 }
 
 export interface HeliosSaveData {
@@ -204,8 +405,10 @@ export interface HeliosSaveData {
   };
   activeShipId: string;
   hangarShips: OwnedShip[];
+  outpostWarehouse?: WarehouseInventory;
   homeBase: HomeBaseConfig | null;
   visitedAndScannedSectors: Record<string, SavedSectorDelta>;
+  logbook?: Record<string, LogbookEntry>;
   options: SavedOptions;
 }
 
@@ -255,6 +458,7 @@ export interface MoonData {
   orbitSpeed: number;
   initialAngle: number;
   color: string;
+  deposits?: ResourceDeposit[];
 }
 
 export interface PlanetRingBand {
@@ -282,6 +486,7 @@ export interface PlanetData {
   ringBands: PlanetRingBand[];
   ringTilt: number;
   moons: MoonData[];
+  deposits?: ResourceDeposit[];
 }
 
 export interface PhysicalAsteroidData {
@@ -296,6 +501,14 @@ export interface PhysicalAsteroidData {
   color: string;
   /** True when this physical asteroid hosts an Asteroid Swarmer bioluminescent nest. */
   isBioNest?: boolean;
+  /** True when this physical asteroid carries extractable mineral veins. */
+  isMineralNode?: boolean;
+  /** Deterministic resource seams carried by this mineral-bearing asteroid. */
+  deposits?: ResourceDeposit[];
+  /** Accent tint for the asteroid's crystalline ore-vein glint. */
+  veinColor?: string;
+  /** Number of extraction cycles (3-5) before this asteroid temporarily depletes. */
+  maxCycles?: number;
 }
 
 export interface AsteroidBeltData {
@@ -308,6 +521,7 @@ export interface AsteroidBeltData {
   color: string;
   /** Larger deterministic physical asteroids grouped in drifting clusters along the belt. */
   asteroids: PhysicalAsteroidData[];
+  deposits?: ResourceDeposit[];
 }
 
 export interface DeepSpacePoiData {
@@ -322,6 +536,7 @@ export interface DeepSpacePoiData {
   pulseOffset: number;
   color: string;
   secondaryColor: string;
+  deposits?: ResourceDeposit[];
 }
 
 export interface NebulaRegionInfo {
@@ -677,6 +892,83 @@ export interface ShipState {
   dockedStationName: string | null;
   /** Short cooldown in seconds after undocking to prevent instant re-capture. */
   dockingCooldown: number;
+  /** Live forward industrial mining beam state (visual aiming & surface contact, no yield yet). */
+  miningBeam: MiningBeamState;
+}
+
+export type MiningBeamHitKind = 'PLANET' | 'MOON' | 'ASTEROID' | 'BELT_RING';
+
+export type MiningExtractionStatus =
+  | 'IDLE'
+  | 'EXTRACTING'
+  | 'SCAN_REQUIRED'
+  | 'CARGO_FULL'
+  | 'DEPLETED'
+  | 'NON_MINEABLE';
+
+export interface AsteroidNodeRuntimeState {
+  remainingCycles: number;
+  /** World time when the node depleted (null while active). */
+  depletedAtWorldTime: number | null;
+}
+
+export interface MiningPickupReadout {
+  id: number;
+  x: number;
+  y: number;
+  text: string;
+  accentColor: string;
+  age: number;
+  maxAge: number;
+  isWarning?: boolean;
+}
+
+export interface MiningHarvestEvent {
+  id: number;
+  itemId: string;
+  itemName: string;
+  quantity: number;
+  targetName: string;
+  accentColor: string;
+}
+
+export interface MiningBeamState {
+  /** True while the Mining Beam control is held and the ship is undocked. */
+  active: boolean;
+  /** Smoothed intensity ramp [0..1] for ignition & dissipation. */
+  intensity: number;
+  /** World-space emitter origin at the ship's forward nose. */
+  originX: number;
+  originY: number;
+  /** World-space termination point (impact surface or max range in open space). */
+  endX: number;
+  endY: number;
+  /** Active beam length in world units. */
+  length: number;
+  /** Articulated forward turret gimbal angle in radians (defaults to ship.angle when unlocked). */
+  beamAngle: number;
+  /** True when the beam intersects a solid body or asteroid belt ring within range. */
+  hasImpact: boolean;
+  /** Category of the impacted target for surface glow & spark feedback. */
+  impactKind: MiningBeamHitKind | null;
+  /** Accent color sampled from the impacted body or belt. */
+  impactColor: string | null;
+  /** Outward surface normal angle (radians) at the impact point for ricochet sparks. */
+  impactNormalAngle: number;
+  /** True when the forward turret gimbal is actively locked onto a valid target in the ±32° cone. */
+  isGimbalLocked: boolean;
+  /** ID of the currently locked target body or belt, if any. */
+  targetId: string | null;
+  /** Display name of the currently locked target body or belt, if any. */
+  targetName: string | null;
+  /** Current extraction cycle progress [0..1] on the locked target. */
+  extractionProgress: number;
+  /** Current extraction eligibility / feedback status for diegetic impact indicators. */
+  extractionStatus: MiningExtractionStatus;
+  /** Remaining extraction cycles on the locked asteroid node (null for unlimited planets/moons). */
+  lockedTargetCyclesRemaining: number | null;
+  /** Maximum extraction cycles on the locked asteroid node (null for unlimited planets/moons). */
+  lockedTargetMaxCycles: number | null;
 }
 
 export interface WarpEvent {
@@ -713,6 +1005,8 @@ export interface SimulationInput {
   shiftBoostHeld: boolean;
   /** Edge-triggered toggle for Cruise mode. */
   cruiseToggleJustPressed: boolean;
+  /** Continuous hold-to-fire state for the industrial Mining Beam. */
+  miningBeamHeld: boolean;
 }
 
 export interface SectorBookmark {
@@ -754,6 +1048,8 @@ export interface UniverseState {
   activeShipId: string;
   /** Player-owned starter & hangar fleet housed at the Frontier Outpost. */
   hangarShips: OwnedShip[];
+  /** Unlimited consolidated Outpost Warehouse inventory keyed by itemId. */
+  outpostWarehouse: WarehouseInventory;
   /** Active user-selected Navigation Waypoint in the current sector (cleared on sector warp). */
   activeWaypoint: NavigationWaypoint | null;
   /** Designated player Home Base system & Orbital Outpost configuration (null if unassigned). */
@@ -770,6 +1066,12 @@ export interface UniverseState {
   bioSightings: Record<string, BioSpeciesKind[]>;
   /** Persisted cosmic phenomenon sightings keyed by "x,y". */
   phenomenonSightings: Record<string, CosmicPhenomenonKind[]>;
+  /** Persisted scanned body / target IDs per sector keyed by "x,y". */
+  scannedBodies: Record<string, string[]>;
+  /** Persistent Galactic Field Guide & Prospected Sites Logbook keyed by LogbookArchetypeId. */
+  logbook: Record<string, LogbookEntry>;
+  /** Live runtime sonar pulse waves and diegetic telemetry highlight brackets. */
+  scanner: ScannerRuntimeState;
   /** Live autonomous spaceborne ecosystem for the currently occupied sector. */
   ecology: SectorEcologyState;
   /** Live dynamic cosmic phenomena, comets, flares, and EM interference state. */
@@ -792,6 +1094,18 @@ export interface UniverseState {
   cameraShake: number;
   /** Incremented whenever the ship glances off a physical asteroid for audio feedback. */
   asteroidBumpCounter: number;
+  /** Per-sector runtime asteroid depletion & natural regeneration state (cleared on warp). */
+  asteroidNodes: Record<string, AsteroidNodeRuntimeState>;
+  /** Transient world-space floating pickup readouts near the ship/beam. */
+  miningPickups: MiningPickupReadout[];
+  /** Most recent completed mining extraction harvest for audio, HUD, and auto-save hooks. */
+  lastMiningHarvestEvent: MiningHarvestEvent | null;
+  /** Incremented whenever a mineral-bearing asteroid node depletes. */
+  miningNodeDepletedCounter: number;
+  /** Incremented whenever mining pauses because the active ship's Cargo Hold is full. */
+  miningCargoFullCounter: number;
+  /** Deterministic monotonic counter used to seed richness-weighted resource extraction rolls. */
+  miningCycleCounter: number;
   particles: ExhaustParticle[];
   particleAccumulator: number;
   eventCounter: number;

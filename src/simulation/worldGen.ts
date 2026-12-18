@@ -39,6 +39,13 @@ import {
   hashStringToSeed,
   SeededRng,
 } from './prng';
+import {
+  generateBeltDeposits,
+  generateMoonDeposits,
+  generatePlanetDeposits,
+  generatePoiDeposits,
+  RESOURCE_REGISTRY,
+} from './resources';
 
 export { SECTOR_HEX_APOTHEM, SECTOR_HEX_RADIUS };
 
@@ -1695,6 +1702,56 @@ export function generateSector(
     stars,
     effectiveConfig.phenomenaRarity,
   );
+
+  // Deterministically attach harvestable resource deposits using isolated seeds
+  // (preserves 100% of existing orbital layouts, radii, and visuals).
+  for (const planet of planets) {
+    planet.deposits = generatePlanetDeposits(globalSeed, planet);
+    for (const moon of planet.moons) {
+      moon.deposits = generateMoonDeposits(globalSeed, moon, planet.category);
+    }
+  }
+  for (const belt of asteroidBelts) {
+    belt.deposits = generateBeltDeposits(globalSeed, belt);
+    const beltDeposits = belt.deposits;
+    if (beltDeposits.length > 0) {
+      for (let idx = 0; idx < belt.asteroids.length; idx++) {
+        const ast = belt.asteroids[idx];
+        const astRng = new SeededRng(ast.shapeSeed ^ 0x4f3a19);
+        // Designate ~65% of physical belt rocks (and at least every 3rd rock) as mineral-bearing nodes
+        const isMineralNode = idx % 3 === 0 || astRng.next() < 0.62;
+        if (!isMineralNode) {
+          ast.isMineralNode = false;
+          continue;
+        }
+        const primary = beltDeposits[idx % beltDeposits.length];
+        const rockDeposits = [primary];
+        if (beltDeposits.length > 1 && astRng.next() < 0.45) {
+          const secondary = beltDeposits[(idx + 1) % beltDeposits.length];
+          if (secondary.resourceId !== primary.resourceId) {
+            rockDeposits.push(secondary);
+          }
+        }
+        const sizeFactor = Math.max(0, Math.min(1, (ast.radius - 16) / 20));
+        const richnessBonus =
+          primary.richness === 'RICH'
+            ? 0.9
+            : primary.richness === 'MODERATE'
+              ? 0.35
+              : 0;
+        ast.isMineralNode = true;
+        ast.deposits = rockDeposits;
+        ast.veinColor = RESOURCE_REGISTRY[primary.resourceId].accentColor;
+        ast.maxCycles = Math.max(
+          3,
+          Math.min(5, Math.round(3 + sizeFactor * 1.3 + richnessBonus)),
+        );
+      }
+    }
+  }
+  for (const poi of pois) {
+    poi.deposits = generatePoiDeposits(globalSeed, poi);
+  }
 
   return {
     key,
