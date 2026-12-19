@@ -46,6 +46,7 @@ import { resolveHighlightPosition } from '../simulation/scanner';
 import { getActiveShipSpec } from '../simulation/ships';
 import {
   formatStarClassification,
+  GalacticBackdropSample,
   getAsteroidTransform,
   getMoonPosition,
   getOutpostPosition,
@@ -55,6 +56,7 @@ import {
   getSectorOutpost,
   getStarPosition,
   resolveWaypointTarget,
+  sampleGalacticBackdropAtWorldPos,
   sectorKey,
 } from '../simulation/worldGen';
 import { getHeavyCruiserSprite } from '../assets/heavyCruiserSprite';
@@ -85,12 +87,132 @@ interface ParallaxStar {
   size: number;
   alpha: number;
   color: string;
+  warmColor: string;
+  voidColor: string;
+  /** Deterministic spatial star-density threshold [0..1] governing smooth emergence/thinning. */
+  densityThreshold: number;
+  twinklePhase: number;
+  hasHalo: boolean;
 }
 
 interface ParallaxLayerConfig {
   tileSize: number;
   factor: number;
   stars: ParallaxStar[];
+}
+
+interface MilkyWayCloudKnot {
+  alongNorm: number; // [0..1] wrapped along band axis
+  acrossOffset: number; // normalized perpendicular offset [-1..1]
+  rxFrac: number; // fraction of viewport diagonal
+  ryFrac: number;
+  rotation: number;
+  rgb: string;
+  alpha: number;
+}
+
+interface MilkyWayDustRift {
+  alongNorm: number;
+  acrossOffset: number;
+  rxFrac: number;
+  ryFrac: number;
+  rotation: number;
+  alpha: number;
+}
+
+interface MilkyWayBandStar {
+  along: number; // [0..BAND_STAR_TILE_LEN)
+  acrossNorm: number; // Gaussian-concentrated perpendicular offset [-1..1]
+  size: number;
+  alpha: number;
+  color: string;
+  densityThreshold: number;
+  twinklePhase: number;
+  hasGlow: boolean;
+}
+
+interface RemnantWispRibbon {
+  xNorm: number;
+  yNorm: number;
+  lengthFrac: number;
+  curveAmp: number;
+  rotation: number;
+  width: number;
+  rgb: string;
+  alpha: number;
+  phase: number;
+}
+
+interface MagnetarFluxArc {
+  xNorm: number;
+  yNorm: number;
+  rxFrac: number;
+  ryFrac: number;
+  rotation: number;
+  rgb: string;
+  alpha: number;
+  phase: number;
+}
+
+interface BlackHoleLensSource {
+  sx: number;
+  sy: number;
+  screenR: number;
+  einsteinR: number;
+  einsteinRSq: number;
+  lensRadius: number;
+  lensRadiusSq: number;
+}
+
+interface MagnetarPulseScreenWave {
+  ox: number;
+  oy: number;
+  screenRadius: number;
+  screenBandWidth: number;
+  intensity: number;
+}
+
+interface PhenomenaBleedContext {
+  blackHoles: BlackHoleLensSource[];
+  hasBlackHole: boolean;
+  blackHoleProximity: number;
+  remnant: {
+    seed: number;
+    sx: number;
+    sy: number;
+    intensity: number;
+  } | null;
+  magnetar: {
+    seed: number;
+    sx: number;
+    sy: number;
+    intensity: number;
+    spinAngle: number;
+  } | null;
+  magnetarPulses: MagnetarPulseScreenWave[];
+}
+
+interface BioSporeMote {
+  x: number;
+  y: number;
+  driftVx: number;
+  driftVy: number;
+  swayAmp: number;
+  swayFreq: number;
+  swayPhase: number;
+  pulseFreq: number;
+  pulsePhase: number;
+  coreRadius: number;
+  haloRadius: number;
+  baseAlpha: number;
+  densityThreshold: number;
+  paletteSlot: number;
+}
+
+interface BioSporeDriftContext {
+  seed: number;
+  thicknessFactor: number;
+  colors: readonly string[];
 }
 
 interface CachedBeltRock {
@@ -183,6 +305,68 @@ const STAR_COLORS = [
   '#C7D2FE',
 ] as const;
 
+const ARM_WARM_STAR_COLORS = [
+  '#FEF3C7',
+  '#FDE68A',
+  '#FCD34D',
+  '#FFFBEB',
+  '#F8FAFC',
+  '#FED7AA',
+  '#FDE68A',
+] as const;
+
+const VOID_COOL_STAR_COLORS = [
+  '#CBD5E1',
+  '#94A3B8',
+  '#E2E8F0',
+  '#BAE6FD',
+  '#CBD5E1',
+] as const;
+
+const MILKY_WAY_CLOUD_RGBS = [
+  '253, 230, 138', // warm starlight gold
+  '254, 243, 199', // champagne cream
+  '248, 250, 252', // unresolved white core
+  '245, 195, 110', // amber dust haze
+  '253, 224, 150', // soft pale gold
+] as const;
+
+const REMNANT_MID_STAR_COLORS = [
+  '#7DD3FC',
+  '#F0ABFC',
+  '#FDE68A',
+  '#BAE6FD',
+  '#E879F9',
+] as const;
+
+const MAGNETAR_MID_STAR_COLORS = [
+  '#DDD6FE',
+  '#C084FC',
+  '#7DD3FC',
+  '#E0F2FE',
+  '#A78BFA',
+] as const;
+
+const REMNANT_WISP_RGBS = [
+  '56, 189, 248', // ionized cyan shock front
+  '232, 121, 249', // supernova rose-magenta filament
+  '245, 158, 11', // warm shock-heated gold
+] as const;
+
+const MAGNETAR_FLUX_RGBS = [
+  '192, 132, 252', // hyper-magnetized violet
+  '56, 189, 248', // pulsar cyan
+  '167, 139, 250', // soft amethyst flux
+] as const;
+
+const BAND_STAR_TILE_LEN = 1800;
+
+function smoothstep(edge0: number, edge1: number, x: number): number {
+  if (edge1 <= edge0) return x >= edge1 ? 1 : 0;
+  const t = Math.max(0, Math.min(1, (x - edge0) / (edge1 - edge0)));
+  return t * t * (3 - 2 * t);
+}
+
 function buildParallaxLayer(
   seedLabel: string,
   tileSize: number,
@@ -192,33 +376,363 @@ function buildParallaxLayer(
   maxSize: number,
   minAlpha: number,
   maxAlpha: number,
+  haloChance: number = 0,
 ): ParallaxLayerConfig {
   const rng = new SeededRng(hashStringToSeed(seedLabel));
   const stars: ParallaxStar[] = [];
   for (let i = 0; i < count; i++) {
+    // Stratified threshold with light jitter guarantees uniform spatial thinning at any density
+    const densityThreshold = Math.min(
+      0.995,
+      Math.max(0, (i + rng.range(0.05, 0.95)) / count),
+    );
     stars.push({
       x: rng.range(0, tileSize),
       y: rng.range(0, tileSize),
       size: rng.range(minSize, maxSize),
       alpha: rng.range(minAlpha, maxAlpha),
       color: rng.pick(STAR_COLORS),
+      warmColor: rng.pick(ARM_WARM_STAR_COLORS),
+      voidColor: rng.pick(VOID_COOL_STAR_COLORS),
+      densityThreshold,
+      twinklePhase: rng.range(0, Math.PI * 2),
+      hasHalo: haloChance > 0 && rng.chance(haloChance),
     });
   }
   return { tileSize, factor, stars };
 }
 
+function buildMilkyWayClouds(): readonly MilkyWayCloudKnot[] {
+  const rng = new SeededRng(hashStringToSeed('MILKY_WAY_CLOUD_KNOTS_V1'));
+  const knots: MilkyWayCloudKnot[] = [];
+  const count = 15;
+  for (let i = 0; i < count; i++) {
+    const alongNorm = (i + rng.range(0.1, 0.9)) / count;
+    // Triangular distribution keeps clouds hugged near the central galactic plane
+    const acrossOffset = (rng.next() - rng.next()) * 0.42;
+    knots.push({
+      alongNorm,
+      acrossOffset,
+      rxFrac: rng.range(0.17, 0.34),
+      ryFrac: rng.range(0.048, 0.115),
+      rotation: rng.range(-0.18, 0.18),
+      rgb: rng.pick(MILKY_WAY_CLOUD_RGBS),
+      alpha: rng.range(0.045, 0.095),
+    });
+  }
+  return knots;
+}
+
+function buildMilkyWayDustRifts(): readonly MilkyWayDustRift[] {
+  const rng = new SeededRng(hashStringToSeed('MILKY_WAY_DUST_RIFTS_V1'));
+  const rifts: MilkyWayDustRift[] = [];
+  const count = 7;
+  for (let i = 0; i < count; i++) {
+    rifts.push({
+      alongNorm: (i + rng.range(0.15, 0.85)) / count,
+      acrossOffset: rng.range(-0.14, 0.14),
+      rxFrac: rng.range(0.16, 0.3),
+      ryFrac: rng.range(0.02, 0.048),
+      rotation: rng.range(-0.14, 0.14),
+      alpha: rng.range(0.24, 0.42),
+    });
+  }
+  return rifts;
+}
+
+function buildMilkyWayBandStars(): readonly MilkyWayBandStar[] {
+  const rng = new SeededRng(hashStringToSeed('MILKY_WAY_BAND_STARS_V1'));
+  const stars: MilkyWayBandStar[] = [];
+  const count = 230;
+  for (let i = 0; i < count; i++) {
+    // 3-sample Irwin-Hall approximation of Gaussian spread centered tightly along the arm spine
+    const gaussianSpread = (rng.next() + rng.next() + rng.next() - 1.5) / 1.5;
+    const absSpread = Math.abs(gaussianSpread);
+    // Core spine stars emerge earliest as you approach a spiral arm; outer halo stars fill in deeper inside
+    const baseThreshold = Math.min(
+      0.96,
+      Math.max(0.02, absSpread * 0.58 + rng.range(0, 0.48)),
+    );
+    const isBrightGiant = absSpread < 0.48 && rng.chance(0.11);
+    stars.push({
+      along: rng.range(0, BAND_STAR_TILE_LEN),
+      acrossNorm: gaussianSpread,
+      size: isBrightGiant ? rng.range(1.35, 2.05) : rng.range(0.65, 1.35),
+      alpha: isBrightGiant ? rng.range(0.58, 0.9) : rng.range(0.24, 0.64),
+      color: rng.pick(ARM_WARM_STAR_COLORS),
+      densityThreshold: baseThreshold,
+      twinklePhase: rng.range(0, Math.PI * 2),
+      hasGlow: isBrightGiant,
+    });
+  }
+  return stars;
+}
+
 // 3 deterministic parallax starfield layers (zero Math.random())
+// Deepest layer carries an expanded 240-star pool that scales dynamically from sparse void to dense arm/cluster.
 const PARALLAX_LAYERS: readonly ParallaxLayerConfig[] = [
-  buildParallaxLayer('STARFIELD_FAR', 1100, 0.08, 95, 0.7, 1.35, 0.28, 0.58),
-  buildParallaxLayer('STARFIELD_MID', 1300, 0.22, 68, 1.0, 1.85, 0.42, 0.76),
-  buildParallaxLayer('STARFIELD_NEAR', 1500, 0.46, 38, 1.3, 2.35, 0.55, 0.92),
+  buildParallaxLayer('STARFIELD_FAR', 1100, 0.075, 240, 0.65, 1.4, 0.28, 0.64, 0.09),
+  buildParallaxLayer('STARFIELD_MID', 1300, 0.22, 76, 1.0, 1.85, 0.42, 0.76, 0),
+  buildParallaxLayer('STARFIELD_NEAR', 1500, 0.46, 38, 1.3, 2.35, 0.55, 0.92, 0),
 ];
+
+const MILKY_WAY_CLOUDS = buildMilkyWayClouds();
+const MILKY_WAY_DUST_RIFTS = buildMilkyWayDustRifts();
+const MILKY_WAY_BAND_STARS = buildMilkyWayBandStars();
 
 const beltRockCache = new Map<number, CachedBeltRock[]>();
 const asteroidShapeCache = new Map<number, Vec2[]>();
 const planetSurfaceCache = new Map<number, PlanetSurfaceFeatures>();
 const nebulaLobeCache = new Map<number, NebulaLobe[]>();
 const cometClusterCache = new Map<number, CachedComet[]>();
+const remnantWispCache = new Map<number, RemnantWispRibbon[]>();
+const magnetarFluxCache = new Map<number, MagnetarFluxArc[]>();
+
+function getRemnantWisps(seed: number): RemnantWispRibbon[] {
+  const existing = remnantWispCache.get(seed);
+  if (existing) return existing;
+
+  const rng = new SeededRng(seed ^ 0x51a7c3d1);
+  const wisps: RemnantWispRibbon[] = [];
+  const count = 9;
+  for (let i = 0; i < count; i++) {
+    wisps.push({
+      xNorm: rng.range(0.05, 0.95),
+      yNorm: rng.range(0.05, 0.95),
+      lengthFrac: rng.range(0.24, 0.48),
+      curveAmp: rng.range(0.06, 0.16) * (rng.chance(0.5) ? 1 : -1),
+      rotation: rng.range(-Math.PI, Math.PI),
+      width: rng.range(10, 22),
+      rgb: REMNANT_WISP_RGBS[i % REMNANT_WISP_RGBS.length],
+      alpha: rng.range(0.045, 0.085),
+      phase: rng.range(0, Math.PI * 2),
+    });
+  }
+  remnantWispCache.set(seed, wisps);
+  return wisps;
+}
+
+function getMagnetarFluxArcs(seed: number): MagnetarFluxArc[] {
+  const existing = magnetarFluxCache.get(seed);
+  if (existing) return existing;
+
+  const rng = new SeededRng(seed ^ 0x7b29e4a3);
+  const arcs: MagnetarFluxArc[] = [];
+  const count = 6;
+  for (let i = 0; i < count; i++) {
+    arcs.push({
+      xNorm: rng.range(0.08, 0.92),
+      yNorm: rng.range(0.08, 0.92),
+      rxFrac: rng.range(0.2, 0.42),
+      ryFrac: rng.range(0.07, 0.18),
+      rotation: rng.range(-Math.PI, Math.PI),
+      rgb: MAGNETAR_FLUX_RGBS[i % MAGNETAR_FLUX_RGBS.length],
+      alpha: rng.range(0.04, 0.075),
+      phase: rng.range(0, Math.PI * 2),
+    });
+  }
+  magnetarFluxCache.set(seed, arcs);
+  return arcs;
+}
+
+function buildPhenomenaBleedContext(
+  sector: SectorData,
+  phenomenaState: SectorPhenomenaState,
+  worldTime: number,
+  camX: number,
+  camY: number,
+  zoom: number,
+  width: number,
+  height: number,
+): PhenomenaBleedContext | null {
+  const blackHoles: BlackHoleLensSource[] = [];
+  let hasBlackHole = false;
+  let minBhDist = Infinity;
+
+  for (let i = 0; i < sector.stars.length; i++) {
+    const star = sector.stars[i];
+    if (star.objectKind !== 'BLACK_HOLE') continue;
+    hasBlackHole = true;
+
+    const pos = getStarPosition(star, worldTime);
+    const distWorld = Math.hypot(pos.x - camX, pos.y - camY);
+    if (distWorld < minBhDist) minBhDist = distWorld;
+
+    const sx = width * 0.5 + (pos.x - camX) * zoom;
+    const sy = height * 0.5 + (pos.y - camY) * zoom;
+    const screenR = star.radius * zoom;
+    const lensRadius = Math.max(screenR * 5.4, 145);
+    const margin = lensRadius + 90;
+
+    if (
+      sx >= -margin &&
+      sx <= width + margin &&
+      sy >= -margin &&
+      sy <= height + margin
+    ) {
+      const einsteinR = screenR * 1.18;
+      blackHoles.push({
+        sx,
+        sy,
+        screenR,
+        einsteinR,
+        einsteinRSq: einsteinR * einsteinR,
+        lensRadius,
+        lensRadiusSq: lensRadius * lensRadius,
+      });
+    }
+  }
+
+  let remnant: PhenomenaBleedContext['remnant'] = null;
+  let magnetar: PhenomenaBleedContext['magnetar'] = null;
+
+  for (let i = 0; i < phenomenaState.activePhenomena.length; i++) {
+    const phen = phenomenaState.activePhenomena[i];
+    if (phen.kind === 'SUPERNOVA_REMNANT') {
+      const pos = getPhenomenonPosition(phen, sector, worldTime);
+      const distWorld = Math.hypot(pos.x - camX, pos.y - camY);
+      const intensity = 0.46 + 0.54 * smoothstep(10500, 2200, distWorld);
+      if (!remnant || intensity > remnant.intensity) {
+        remnant = {
+          seed: phen.seed,
+          sx: width * 0.5 + (pos.x - camX) * zoom,
+          sy: height * 0.5 + (pos.y - camY) * zoom,
+          intensity,
+        };
+      }
+    } else if (phen.kind === 'MAGNETAR') {
+      const pos = getPhenomenonPosition(phen, sector, worldTime);
+      const distWorld = Math.hypot(pos.x - camX, pos.y - camY);
+      const intensity = 0.42 + 0.58 * smoothstep(10500, 2000, distWorld);
+      if (!magnetar || intensity > magnetar.intensity) {
+        magnetar = {
+          seed: phen.seed,
+          sx: width * 0.5 + (pos.x - camX) * zoom,
+          sy: height * 0.5 + (pos.y - camY) * zoom,
+          intensity,
+          spinAngle: worldTime * 0.55 + (phen.seed % 1000) * 0.01,
+        };
+      }
+    }
+  }
+
+  if (!hasBlackHole && !remnant && !magnetar) {
+    return null;
+  }
+
+  const magnetarPulses: MagnetarPulseScreenWave[] = [];
+  if (magnetar) {
+    for (let i = 0; i < phenomenaState.emPulses.length; i++) {
+      const pulse = phenomenaState.emPulses[i];
+      if (pulse.sourceKind !== 'MAGNETAR') continue;
+      magnetarPulses.push({
+        ox: width * 0.5 + (pulse.originX - camX) * zoom,
+        oy: height * 0.5 + (pulse.originY - camY) * zoom,
+        screenRadius: pulse.radius * zoom,
+        screenBandWidth: Math.max(28, pulse.bandWidth * zoom),
+        intensity: pulse.intensity,
+      });
+    }
+  }
+
+  const blackHoleProximity = hasBlackHole
+    ? 0.3 + 0.7 * smoothstep(9500, 1400, minBhDist)
+    : 0;
+
+  return {
+    blackHoles,
+    hasBlackHole,
+    blackHoleProximity,
+    remnant,
+    magnetar,
+    magnetarPulses,
+  };
+}
+
+const BIO_SPORE_TILE_SIZE = 1400;
+const DEFAULT_BIO_SPORE_COLORS: readonly string[] = [
+  '#5EEAD4',
+  '#67E8F9',
+  '#34D399',
+];
+const bioSporeCache = new Map<number, BioSporeMote[]>();
+
+function getBioSporeMotes(seed: number): BioSporeMote[] {
+  const existing = bioSporeCache.get(seed);
+  if (existing) return existing;
+
+  const rng = new SeededRng((seed ^ 0x3b10f7c9) >>> 0);
+  const motes: BioSporeMote[] = [];
+  const count = 24;
+  // Shared gentle sector-wide nebula current with slight per-mote variance
+  const currentAngle = rng.range(0, Math.PI * 2);
+  const baseCurrentSpeed = rng.range(3.5, 6.5);
+
+  for (let i = 0; i < count; i++) {
+    const angle = currentAngle + rng.range(-0.48, 0.48);
+    const speed = baseCurrentSpeed * rng.range(0.65, 1.45);
+    const densityThreshold = Math.min(
+      0.99,
+      Math.max(0, (i + rng.range(0.08, 0.92)) / count),
+    );
+    motes.push({
+      x: rng.range(0, BIO_SPORE_TILE_SIZE),
+      y: rng.range(0, BIO_SPORE_TILE_SIZE),
+      driftVx: Math.cos(angle) * speed,
+      driftVy: Math.sin(angle) * speed,
+      swayAmp: rng.range(10, 24),
+      swayFreq: rng.range(0.16, 0.34),
+      swayPhase: rng.range(0, Math.PI * 2),
+      pulseFreq: rng.range(0.55, 1.15),
+      pulsePhase: rng.range(0, Math.PI * 2),
+      coreRadius: rng.range(1.15, 2.05),
+      haloRadius: rng.range(5.2, 10.6),
+      baseAlpha: rng.range(0.28, 0.48),
+      densityThreshold,
+      paletteSlot: i % 3,
+    });
+  }
+  bioSporeCache.set(seed, motes);
+  return motes;
+}
+
+function buildBioSporeDriftContext(
+  sector: SectorData,
+  ecology: SectorEcologyState,
+): BioSporeDriftContext | null {
+  if (!sector.nebula.isNebula || sector.nebula.intensity < 0.35) {
+    return null;
+  }
+
+  let hasLeviathan = ecology.leviathans.length > 0;
+  if (!hasLeviathan) {
+    for (let i = 0; i < sector.bioSpawns.length; i++) {
+      if (sector.bioSpawns[i].species === 'VOID_LEVIATHAN') {
+        hasLeviathan = true;
+        break;
+      }
+    }
+  }
+  if (!hasLeviathan) return null;
+
+  // Match the resident Void Leviathan's exact bioluminescent spore hues when available
+  let colors: readonly string[] = DEFAULT_BIO_SPORE_COLORS;
+  if (ecology.leviathans.length > 0) {
+    const primaryAccent = ecology.leviathans[0].accentColor;
+    const secondaryAccent =
+      ecology.leviathans.length > 1
+        ? ecology.leviathans[1].accentColor
+        : '#99F6E4';
+    colors = [primaryAccent, secondaryAccent, '#CCFBF1'];
+  }
+
+  const thicknessFactor = smoothstep(0.35, 0.86, sector.nebula.intensity);
+  return {
+    seed: sector.seed,
+    thicknessFactor,
+    colors,
+  };
+}
 
 function getBeltRocks(belt: AsteroidBeltData): CachedBeltRock[] {
   const existing = beltRockCache.get(belt.seed);
@@ -537,6 +1051,141 @@ function positiveMod(n: number, m: number): number {
   return ((n % m) + m) % m;
 }
 
+function computeGalacticBandIntensity(backdrop: GalacticBackdropSample): number {
+  const bandSignal = backdrop.density * 0.82 + backdrop.spiralRidge * 0.18;
+  // Gate by raw density so genuine intergalactic voids (< 0.39) stay completely free of golden band haze
+  const voidGate = smoothstep(0.39, 0.49, backdrop.density);
+  return smoothstep(0.45, 0.7, bandSignal) * voidGate;
+}
+
+function drawMilkyWayBand(
+  ctx: CanvasRenderingContext2D,
+  width: number,
+  height: number,
+  backdrop: GalacticBackdropSample,
+  bandIntensity: number,
+): void {
+  if (bandIntensity <= 0.005) return;
+
+  const diag = Math.hypot(width, height);
+  const bandHalfHeight = diag * 0.29;
+  const bandLength = diag * 1.4;
+  const wrapLen = diag * 1.75;
+
+  const cosA = Math.cos(backdrop.armAngle);
+  const sinA = Math.sin(backdrop.armAngle);
+  const camAlong = backdrop.globalCamX * cosA + backdrop.globalCamY * sinA;
+  const camAcross = -backdrop.globalCamX * sinA + backdrop.globalCamY * cosA;
+
+  // Subtle lateral cosmic sway keeps the ribbon gracefully framed while drifting naturally
+  const acrossShift = Math.sin(camAcross * 0.000018) * diag * 0.062;
+  const clusterBoost = smoothstep(0.58, 0.82, backdrop.density);
+
+  ctx.save();
+  ctx.translate(width * 0.5, height * 0.5);
+  ctx.rotate(backdrop.armAngle);
+  ctx.translate(0, acrossShift);
+
+  // 1. Broad unresolved golden/champagne galactic plane glow ribbon
+  const ribbonGrad = ctx.createLinearGradient(
+    0,
+    -bandHalfHeight,
+    0,
+    bandHalfHeight,
+  );
+  const skirtAlpha = (0.028 + clusterBoost * 0.014) * bandIntensity;
+  const bodyAlpha = (0.064 + clusterBoost * 0.026) * bandIntensity;
+  const coreAlpha = (0.098 + clusterBoost * 0.036) * bandIntensity;
+
+  ribbonGrad.addColorStop(0, 'rgba(120, 92, 56, 0)');
+  ribbonGrad.addColorStop(0.2, `rgba(160, 122, 74, ${skirtAlpha.toFixed(4)})`);
+  ribbonGrad.addColorStop(0.39, `rgba(245, 200, 118, ${bodyAlpha.toFixed(4)})`);
+  ribbonGrad.addColorStop(0.5, `rgba(254, 241, 204, ${coreAlpha.toFixed(4)})`);
+  ribbonGrad.addColorStop(0.61, `rgba(245, 200, 118, ${bodyAlpha.toFixed(4)})`);
+  ribbonGrad.addColorStop(0.8, `rgba(160, 122, 74, ${skirtAlpha.toFixed(4)})`);
+  ribbonGrad.addColorStop(1, 'rgba(120, 92, 56, 0)');
+
+  ctx.fillStyle = ribbonGrad;
+  ctx.fillRect(
+    -bandLength * 0.65,
+    -bandHalfHeight,
+    bandLength * 1.3,
+    bandHalfHeight * 2,
+  );
+
+  // 2. Seeded luminous star-cloud knots wrapping smoothly along the spiral arm
+  const cloudParallax = 0.015;
+  for (let i = 0; i < MILKY_WAY_CLOUDS.length; i++) {
+    const knot = MILKY_WAY_CLOUDS[i];
+    const localX =
+      positiveMod(knot.alongNorm * wrapLen - camAlong * cloudParallax, wrapLen) -
+      wrapLen * 0.5;
+    const rx = knot.rxFrac * diag;
+    if (localX + rx < -bandLength * 0.6 || localX - rx > bandLength * 0.6) {
+      continue;
+    }
+    const localY = knot.acrossOffset * bandHalfHeight;
+    const ry = knot.ryFrac * diag;
+    const peakAlpha = Math.min(
+      0.16,
+      knot.alpha * bandIntensity * (0.88 + clusterBoost * 0.35),
+    );
+
+    ctx.save();
+    ctx.translate(localX, localY);
+    ctx.rotate(knot.rotation);
+    ctx.scale(1, ry / rx);
+
+    const grad = ctx.createRadialGradient(0, 0, rx * 0.06, 0, 0, rx);
+    grad.addColorStop(0, `rgba(${knot.rgb}, ${peakAlpha.toFixed(4)})`);
+    grad.addColorStop(
+      0.46,
+      `rgba(${knot.rgb}, ${(peakAlpha * 0.42).toFixed(4)})`,
+    );
+    grad.addColorStop(1, `rgba(${knot.rgb}, 0)`);
+
+    ctx.fillStyle = grad;
+    ctx.beginPath();
+    ctx.arc(0, 0, rx, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+  }
+
+  // 3. Delicate dark interstellar dust-lane rifts bisecting the luminous core
+  const riftParallax = 0.019;
+  for (let i = 0; i < MILKY_WAY_DUST_RIFTS.length; i++) {
+    const rift = MILKY_WAY_DUST_RIFTS[i];
+    const localX =
+      positiveMod(rift.alongNorm * wrapLen - camAlong * riftParallax, wrapLen) -
+      wrapLen * 0.5;
+    const rx = rift.rxFrac * diag;
+    if (localX + rx < -bandLength * 0.6 || localX - rx > bandLength * 0.6) {
+      continue;
+    }
+    const localY = rift.acrossOffset * bandHalfHeight;
+    const ry = rift.ryFrac * diag;
+    const peakAlpha = rift.alpha * bandIntensity * 0.72;
+
+    ctx.save();
+    ctx.translate(localX, localY);
+    ctx.rotate(rift.rotation);
+    ctx.scale(1, ry / rx);
+
+    const grad = ctx.createRadialGradient(0, 0, rx * 0.05, 0, 0, rx);
+    grad.addColorStop(0, `rgba(3, 4, 8, ${peakAlpha.toFixed(4)})`);
+    grad.addColorStop(0.55, `rgba(5, 6, 12, ${(peakAlpha * 0.45).toFixed(4)})`);
+    grad.addColorStop(1, 'rgba(5, 6, 12, 0)');
+
+    ctx.fillStyle = grad;
+    ctx.beginPath();
+    ctx.arc(0, 0, rx, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+  }
+
+  ctx.restore();
+}
+
 function drawNebulaBackdrop(
   ctx: CanvasRenderingContext2D,
   width: number,
@@ -544,16 +1193,30 @@ function drawNebulaBackdrop(
   sector: SectorData,
   camX: number,
   camY: number,
+  backdrop: GalacticBackdropSample,
 ): void {
-  // Deep obsidian space base
-  ctx.fillStyle = '#050811';
+  // Smoothly deepen the space canvas from rich cosmic obsidian in arms down to near-pitch-black in intergalactic voids
+  const voidDepth = 1 - smoothstep(0.32, 0.49, backdrop.density);
+  const armWarmth = smoothstep(0.46, 0.72, backdrop.density);
+
+  const baseR = Math.round(5 - voidDepth * 4 + armWarmth * 3);
+  const baseG = Math.round(8 - voidDepth * 6 + armWarmth * 2);
+  const baseB = Math.round(17 - voidDepth * 12 + armWarmth * 1);
+  ctx.fillStyle = `rgb(${baseR}, ${baseG}, ${baseB})`;
   ctx.fillRect(0, 0, width, height);
+
+  // Ultra-deep sweeping golden Milky Way ribbon & dust haze (emerges in spiral arms & clusters, dissolves in voids)
+  const bandIntensity = computeGalacticBandIntensity(backdrop);
+  drawMilkyWayBand(ctx, width, height, backdrop, bandIntensity);
 
   const { nebula } = sector;
   const maxSpan = Math.max(width, height);
 
   if (!nebula.isNebula) {
-    // Subtle deep-space ambient wash for non-nebula sectors
+    // Subtle deep-space ambient wash for non-nebula sectors (fades almost completely out in deep voids)
+    const washVisibility = 1 - voidDepth * 0.92;
+    if (washVisibility <= 0.02) return;
+
     const centerX = width * 0.52 - camX * 0.018;
     const centerY = height * 0.48 - camY * 0.018;
     const radius = maxSpan * 0.72;
@@ -565,9 +1228,10 @@ function drawNebulaBackdrop(
       centerY,
       radius,
     );
-    const a = Math.min(0.11, nebula.intensity * 0.7);
-    grad.addColorStop(0, `rgba(${nebula.rgb}, ${a.toFixed(3)})`);
-    grad.addColorStop(0.55, 'rgba(15, 23, 42, 0.10)');
+    const a = Math.min(0.11, nebula.intensity * 0.7) * washVisibility;
+    const midAlpha = 0.095 * washVisibility;
+    grad.addColorStop(0, `rgba(${nebula.rgb}, ${a.toFixed(4)})`);
+    grad.addColorStop(0.55, `rgba(15, 23, 42, ${midAlpha.toFixed(4)})`);
     grad.addColorStop(1, 'rgba(5, 8, 17, 0)');
     ctx.fillStyle = grad;
     ctx.fillRect(0, 0, width, height);
@@ -617,16 +1281,430 @@ function drawNebulaBackdrop(
   ctx.restore();
 }
 
+function drawMidgroundPhenomenaBleed(
+  ctx: CanvasRenderingContext2D,
+  width: number,
+  height: number,
+  camX: number,
+  camY: number,
+  worldTime: number,
+  bleed: PhenomenaBleedContext,
+): void {
+  const maxSpan = Math.max(width, height);
+
+  // 1. Supernova Remnant: faint mid-ground shockwave filament wisps & ionized cosmic glow
+  if (bleed.remnant) {
+    const { seed, sx: remX, sy: remY, intensity } = bleed.remnant;
+    const wisps = getRemnantWisps(seed);
+    const wrapW = width * 1.45;
+    const wrapH = height * 1.45;
+    const pf = 0.155;
+
+    ctx.save();
+    ctx.globalCompositeOperation = 'lighter';
+
+    // Subtle sector-wide ionized remnant glow loosely biased toward the remnant's direction
+    const clampedX = Math.max(-width * 0.35, Math.min(width * 1.35, remX));
+    const clampedY = Math.max(-height * 0.35, Math.min(height * 1.35, remY));
+    const glowR = maxSpan * 0.78;
+    const ambientGrad = ctx.createRadialGradient(
+      clampedX,
+      clampedY,
+      glowR * 0.05,
+      clampedX,
+      clampedY,
+      glowR,
+    );
+    ambientGrad.addColorStop(0, `rgba(232, 121, 249, ${(0.042 * intensity).toFixed(4)})`);
+    ambientGrad.addColorStop(0.45, `rgba(56, 189, 248, ${(0.032 * intensity).toFixed(4)})`);
+    ambientGrad.addColorStop(1, 'rgba(5, 8, 17, 0)');
+    ctx.fillStyle = ambientGrad;
+    ctx.fillRect(0, 0, width, height);
+
+    // Sweeping mid-ground shockwave filament wisps
+    ctx.lineCap = 'round';
+    for (let i = 0; i < wisps.length; i++) {
+      const wisp = wisps[i];
+      const cx =
+        positiveMod(wisp.xNorm * wrapW - camX * pf, wrapW) -
+        (wrapW - width) * 0.5;
+      const cy =
+        positiveMod(wisp.yNorm * wrapH - camY * pf, wrapH) -
+        (wrapH - height) * 0.5;
+      const len = wisp.lengthFrac * maxSpan;
+      if (cx + len < -40 || cx - len > width + 40 || cy + len < -40 || cy - len > height + 40) {
+        continue;
+      }
+
+      const breath = 0.86 + 0.14 * Math.sin(worldTime * 0.52 + wisp.phase);
+      const driftWave = Math.sin(worldTime * 0.34 + wisp.phase) * len * 0.035;
+      const halfL = len * 0.5;
+      const ctrlY = wisp.curveAmp * maxSpan + driftWave;
+
+      ctx.save();
+      ctx.translate(cx, cy);
+      ctx.rotate(wisp.rotation);
+
+      // Broad diffuse shockwave haze ribbon
+      ctx.strokeStyle = `rgba(${wisp.rgb}, ${(wisp.alpha * 0.52 * intensity * breath).toFixed(4)})`;
+      ctx.lineWidth = wisp.width;
+      ctx.beginPath();
+      ctx.moveTo(-halfL, 0);
+      ctx.quadraticCurveTo(0, ctrlY, halfL, 0);
+      ctx.stroke();
+
+      // Gossamer crisp filament edge
+      ctx.strokeStyle = `rgba(${wisp.rgb}, ${(wisp.alpha * 1.15 * intensity * breath).toFixed(4)})`;
+      ctx.lineWidth = 1.4;
+      ctx.beginPath();
+      ctx.moveTo(-halfL * 0.92, ctrlY * 0.08);
+      ctx.quadraticCurveTo(0, ctrlY * 1.06, halfL * 0.92, -ctrlY * 0.06);
+      ctx.stroke();
+
+      ctx.restore();
+    }
+    ctx.restore();
+  }
+
+  // 2. Magnetar: faint mid-ground hyper-magnetic flux veils & harmonic violet-cyan arcs
+  if (bleed.magnetar) {
+    const { seed, intensity, spinAngle } = bleed.magnetar;
+    const arcs = getMagnetarFluxArcs(seed);
+    const wrapW = width * 1.45;
+    const wrapH = height * 1.45;
+    const pf = 0.16;
+
+    ctx.save();
+    ctx.globalCompositeOperation = 'lighter';
+    for (let i = 0; i < arcs.length; i++) {
+      const arc = arcs[i];
+      const cx =
+        positiveMod(arc.xNorm * wrapW - camX * pf, wrapW) -
+        (wrapW - width) * 0.5;
+      const cy =
+        positiveMod(arc.yNorm * wrapH - camY * pf, wrapH) -
+        (wrapH - height) * 0.5;
+      const rx = arc.rxFrac * maxSpan;
+      const ry = arc.ryFrac * maxSpan;
+      if (cx + rx < -40 || cx - rx > width + 40 || cy + rx < -40 || cy - rx > height + 40) {
+        continue;
+      }
+
+      const harmonic = 0.82 + 0.18 * Math.sin(worldTime * 1.15 + arc.phase);
+      ctx.save();
+      ctx.translate(cx, cy);
+      ctx.rotate(arc.rotation + Math.sin(spinAngle * 0.15 + arc.phase) * 0.08);
+
+      // Soft ionized magnetic veil
+      ctx.strokeStyle = `rgba(${arc.rgb}, ${(arc.alpha * 0.55 * intensity * harmonic).toFixed(4)})`;
+      ctx.lineWidth = 12;
+      ctx.beginPath();
+      ctx.ellipse(0, 0, rx, ry, 0, -Math.PI * 0.36, Math.PI * 0.36);
+      ctx.stroke();
+
+      // Delicate magnetic field-line filament
+      ctx.strokeStyle = `rgba(${arc.rgb}, ${(arc.alpha * 1.2 * intensity * harmonic).toFixed(4)})`;
+      ctx.lineWidth = 1.25;
+      ctx.beginPath();
+      ctx.ellipse(0, 0, rx, ry, 0, -Math.PI * 0.42, Math.PI * 0.42);
+      ctx.stroke();
+
+      ctx.restore();
+    }
+    ctx.restore();
+  }
+
+  // 3. Black Hole: ultra-subtle background spacetime lensing veil hugging the event horizon
+  if (bleed.blackHoles.length > 0) {
+    ctx.save();
+    for (let i = 0; i < bleed.blackHoles.length; i++) {
+      const bh = bleed.blackHoles[i];
+      const grad = ctx.createRadialGradient(
+        bh.sx,
+        bh.sy,
+        bh.screenR * 0.95,
+        bh.sx,
+        bh.sy,
+        bh.lensRadius,
+      );
+      grad.addColorStop(0, 'rgba(253, 224, 71, 0.055)');
+      grad.addColorStop(0.24, 'rgba(192, 132, 252, 0.042)');
+      grad.addColorStop(0.58, 'rgba(99, 102, 241, 0.02)');
+      grad.addColorStop(1, 'rgba(5, 8, 17, 0)');
+      ctx.fillStyle = grad;
+      ctx.beginPath();
+      ctx.arc(bh.sx, bh.sy, bh.lensRadius, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.restore();
+  }
+}
+
+function drawMilkyWayBandStars(
+  ctx: CanvasRenderingContext2D,
+  width: number,
+  height: number,
+  backdrop: GalacticBackdropSample,
+  bandIntensity: number,
+  worldTime: number,
+  blackHoles: readonly BlackHoleLensSource[] | null,
+): void {
+  if (bandIntensity <= 0.015) return;
+
+  const diag = Math.hypot(width, height);
+  const bandHalfHeight = diag * 0.255;
+  const cosA = Math.cos(backdrop.armAngle);
+  const sinA = Math.sin(backdrop.armAngle);
+
+  const camAlong = backdrop.globalCamX * cosA + backdrop.globalCamY * sinA;
+  const camAcross = -backdrop.globalCamX * sinA + backdrop.globalCamY * cosA;
+  const acrossShift = Math.sin(camAcross * 0.000018) * diag * 0.062;
+
+  const clusterBoost = smoothstep(0.58, 0.82, backdrop.density);
+  const brightnessScale = 0.58 + bandIntensity * 0.55 + clusterBoost * 0.22;
+
+  const halfSpanX = diag * 0.62;
+  const tileShift = positiveMod(-camAlong * 0.036, BAND_STAR_TILE_LEN);
+  const firstTileX =
+    Math.floor((-halfSpanX - tileShift) / BAND_STAR_TILE_LEN) *
+      BAND_STAR_TILE_LEN +
+    tileShift;
+
+  const hasLensing = blackHoles !== null && blackHoles.length > 0;
+  const centerX = width * 0.5;
+  const centerY = height * 0.5;
+
+  ctx.save();
+  if (!hasLensing) {
+    ctx.translate(centerX, centerY);
+    ctx.rotate(backdrop.armAngle);
+    ctx.translate(0, acrossShift);
+  }
+
+  for (
+    let tileOrigin = firstTileX;
+    tileOrigin < halfSpanX + BAND_STAR_TILE_LEN;
+    tileOrigin += BAND_STAR_TILE_LEN
+  ) {
+    for (let i = 0; i < MILKY_WAY_BAND_STARS.length; i++) {
+      const star = MILKY_WAY_BAND_STARS[i];
+      if (bandIntensity < star.densityThreshold - 0.09) continue;
+
+      const lx = tileOrigin + star.along;
+      if (lx < -halfSpanX || lx > halfSpanX) continue;
+
+      const fade = smoothstep(
+        star.densityThreshold - 0.09,
+        star.densityThreshold + 0.09,
+        bandIntensity,
+      );
+      if (fade <= 0.01) continue;
+
+      const ly = star.acrossNorm * bandHalfHeight;
+      const shimmer =
+        0.9 + 0.1 * Math.sin(worldTime * 1.45 + star.twinklePhase);
+      let alpha = Math.min(1, star.alpha * fade * brightnessScale * shimmer);
+      if (alpha <= 0.015) continue;
+
+      if (!hasLensing) {
+        if (star.hasGlow && bandIntensity > 0.2) {
+          const glowFade = smoothstep(0.2, 0.55, bandIntensity);
+          const haloSize = star.size * 2.85;
+          ctx.globalAlpha = alpha * 0.26 * glowFade;
+          ctx.fillStyle = '#FDE68A';
+          ctx.fillRect(
+            lx - (haloSize - star.size) * 0.5,
+            ly - (haloSize - star.size) * 0.5,
+            haloSize,
+            haloSize,
+          );
+        }
+
+        ctx.globalAlpha = alpha;
+        ctx.fillStyle = star.color;
+        ctx.fillRect(lx, ly, star.size, star.size);
+      } else {
+        // Project into screen space so Milky Way band stars bend seamlessly behind black hole event horizons
+        const shiftedY = ly + acrossShift;
+        let sx = centerX + lx * cosA - shiftedY * sinA;
+        let sy = centerY + lx * sinA + shiftedY * cosA;
+        if (sx < -48 || sx > width + 48 || sy < -48 || sy > height + 48) {
+          continue;
+        }
+
+        let maxLens = 0;
+        let lensBh: BlackHoleLensSource | null = null;
+        let lensDist = 0;
+        let lensAngle = 0;
+        let centerAttenuation = 1;
+
+        for (let b = 0; b < blackHoles.length; b++) {
+          const bh = blackHoles[b];
+          const dx = sx - bh.sx;
+          const dy = sy - bh.sy;
+          const distSq = dx * dx + dy * dy;
+          if (distSq < bh.lensRadiusSq) {
+            const dist = Math.sqrt(distSq);
+            const safeDist = Math.max(dist, 0.001);
+            const rx = dx / safeDist;
+            const ry = dy / safeDist;
+            const rImg = 0.5 * (dist + Math.sqrt(distSq + 4 * bh.einsteinRSq));
+            const windowFade = smoothstep(bh.lensRadius, bh.screenR * 1.25, dist);
+            const push = (rImg - dist) * windowFade;
+            sx += rx * push;
+            sy += ry * push;
+
+            const localLens = smoothstep(bh.lensRadius, bh.screenR * 1.05, dist);
+            if (localLens > maxLens) {
+              maxLens = localLens;
+              lensBh = bh;
+              lensDist = Math.hypot(sx - bh.sx, sy - bh.sy);
+              lensAngle = Math.atan2(sy - bh.sy, sx - bh.sx);
+              centerAttenuation = smoothstep(
+                bh.screenR * 0.06,
+                bh.screenR * 0.36,
+                dist,
+              );
+            }
+          }
+        }
+
+        if (maxLens > 0.18 && lensBh && lensDist > lensBh.screenR * 0.92) {
+          const arcHalf = Math.min(
+            0.22,
+            (maxLens * maxLens * (star.size * 5.2 + 4.5)) / Math.max(18, lensDist),
+          );
+          alpha = Math.min(1, alpha * (1 + maxLens * 0.35) * centerAttenuation);
+          if (alpha <= 0.015) continue;
+          ctx.lineCap = 'round';
+          ctx.globalAlpha = alpha;
+          ctx.strokeStyle = maxLens > 0.5 ? '#FEF3C7' : star.color;
+          ctx.lineWidth = Math.max(0.85, star.size * 0.85);
+          ctx.beginPath();
+          ctx.arc(lensBh.sx, lensBh.sy, lensDist, lensAngle - arcHalf, lensAngle + arcHalf);
+          ctx.stroke();
+        } else {
+          if (star.hasGlow && bandIntensity > 0.2) {
+            const glowFade = smoothstep(0.2, 0.55, bandIntensity);
+            const haloSize = star.size * 2.85;
+            ctx.globalAlpha = alpha * 0.26 * glowFade;
+            ctx.fillStyle = '#FDE68A';
+            ctx.fillRect(
+              sx - (haloSize - star.size) * 0.5,
+              sy - (haloSize - star.size) * 0.5,
+              haloSize,
+              haloSize,
+            );
+          }
+
+          ctx.globalAlpha = alpha;
+          ctx.fillStyle = star.color;
+          ctx.fillRect(sx, sy, star.size, star.size);
+        }
+      }
+    }
+  }
+
+  ctx.globalAlpha = 1;
+  ctx.restore();
+}
+
+function drawBioluminescentSporeDrift(
+  ctx: CanvasRenderingContext2D,
+  width: number,
+  height: number,
+  camX: number,
+  camY: number,
+  worldTime: number,
+  sporeDrift: BioSporeDriftContext,
+): void {
+  const motes = getBioSporeMotes(sporeDrift.seed);
+  const tile = BIO_SPORE_TILE_SIZE;
+  const parallaxFactor = 0.195;
+  const activeRatio = 0.42 + sporeDrift.thicknessFactor * 0.58;
+  const intensityScale = 0.68 + sporeDrift.thicknessFactor * 0.32;
+
+  ctx.save();
+  ctx.globalCompositeOperation = 'lighter';
+
+  for (let i = 0; i < motes.length; i++) {
+    const mote = motes[i];
+    if (mote.densityThreshold > activeRatio) continue;
+
+    // Slow organic pulse: long quiet embers gently blooming into faint bioluminescent motes
+    const rawWave =
+      0.5 + 0.5 * Math.sin(worldTime * mote.pulseFreq + mote.pulsePhase);
+    const pulse = Math.pow(rawWave, 1.85);
+    const peakAlpha = (0.045 + pulse * mote.baseAlpha) * intensityScale;
+    if (peakAlpha <= 0.02) continue;
+
+    const swayX =
+      Math.sin(worldTime * mote.swayFreq + mote.swayPhase) * mote.swayAmp;
+    const swayY =
+      Math.cos(worldTime * mote.swayFreq * 0.73 + mote.swayPhase * 1.37) *
+      mote.swayAmp *
+      0.76;
+
+    const baseX = positiveMod(
+      mote.x + worldTime * mote.driftVx - camX * parallaxFactor + swayX,
+      tile,
+    );
+    const baseY = positiveMod(
+      mote.y + worldTime * mote.driftVy - camY * parallaxFactor + swayY,
+      tile,
+    );
+
+    const haloR = mote.haloRadius * (0.76 + pulse * 0.44);
+    const coreR = mote.coreRadius * (0.8 + pulse * 0.32);
+    const color =
+      sporeDrift.colors[mote.paletteSlot % sporeDrift.colors.length];
+
+    const startX = baseX > tile - 24 ? baseX - tile : baseX;
+    const startY = baseY > tile - 24 ? baseY - tile : baseY;
+
+    for (let sx = startX; sx < width + 24; sx += tile) {
+      for (let sy = startY; sy < height + 24; sy += tile) {
+        if (sx < -24 || sy < -24) continue;
+
+        // Soft glowing bioluminescent halo
+        ctx.globalAlpha = peakAlpha * 0.78;
+        const grad = ctx.createRadialGradient(sx, sy, 0, sx, sy, haloR);
+        grad.addColorStop(0, color);
+        grad.addColorStop(0.42, color);
+        grad.addColorStop(1, 'rgba(0, 0, 0, 0)');
+        ctx.fillStyle = grad;
+        ctx.beginPath();
+        ctx.arc(sx, sy, haloR, 0, Math.PI * 2);
+        ctx.fill();
+
+        // Delicate luminous spore nucleus
+        ctx.globalAlpha = Math.min(1, peakAlpha * (1.05 + pulse * 0.45));
+        ctx.fillStyle = pulse > 0.65 ? '#F0FDFA' : color;
+        ctx.beginPath();
+        ctx.arc(sx, sy, coreR, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+  }
+
+  ctx.globalAlpha = 1;
+  ctx.restore();
+}
+
 function drawParallaxStarfields(
   ctx: CanvasRenderingContext2D,
   width: number,
   height: number,
   camX: number,
   camY: number,
+  backdrop: GalacticBackdropSample,
+  worldTime: number,
   shipVx: number,
   shipVy: number,
   cruiseActive: boolean,
   titleScreenMode: boolean,
+  phenomenaBleed: PhenomenaBleedContext | null,
+  bioSporeDrift: BioSporeDriftContext | null,
 ): void {
   const speed = Math.hypot(shipVx, shipVy);
   const streakScale =
@@ -634,44 +1712,321 @@ function drawParallaxStarfields(
       ? Math.min(1, (speed - 520) / 1100)
       : 0;
 
+  const bandIntensity = computeGalacticBandIntensity(backdrop);
+  const farDensityFactor = smoothstep(0.33, 0.69, backdrop.density);
+  const midDensityFactor = smoothstep(0.32, 0.56, backdrop.density);
+  const armWarmth = smoothstep(0.42, 0.64, backdrop.density);
+  const farHaloStrength = smoothstep(0.46, 0.69, backdrop.density);
+
+  const blackHoles =
+    phenomenaBleed && phenomenaBleed.blackHoles.length > 0
+      ? phenomenaBleed.blackHoles
+      : null;
+
+  // Layer 0a: Ultra-deep concentrated golden/white Milky Way band micro-stars
+  drawMilkyWayBandStars(
+    ctx,
+    width,
+    height,
+    backdrop,
+    bandIntensity,
+    worldTime,
+    blackHoles,
+  );
+
+  // Dynamic density ratios & brightness multipliers per parallax depth
+  // Deepest layer (0): thins dramatically down to ~4.5% in deep voids and fills 100% warmly in dense arms/clusters
+  const farTargetRatio = 0.045 + farDensityFactor * 0.955;
+  const farBrightness = 0.26 + farDensityFactor * 1.04;
+
+  // Mid layer (1): subtle thinning (~52% -> 100%) and gentle dimming in intergalactic voids
+  const midTargetRatio = 0.52 + midDensityFactor * 0.48;
+  const midBrightness = 0.58 + midDensityFactor * 0.48;
+
+  // Near layer (2): preserved at 100% count with high clarity for flight sensation & cruise streaks
+  const nearBrightness = 0.84 + midDensityFactor * 0.16;
+
+  const globalCamX = backdrop.globalCamX;
+  const globalCamY = backdrop.globalCamY;
+
   for (let l = 0; l < PARALLAX_LAYERS.length; l++) {
+    // Layer 0b -> 1 transition: render mid-ground phenomena bleed-through wisps & flux veils behind the mid star layer
+    if (l === 1 && phenomenaBleed) {
+      ctx.globalAlpha = 1;
+      drawMidgroundPhenomenaBleed(
+        ctx,
+        width,
+        height,
+        camX,
+        camY,
+        worldTime,
+        phenomenaBleed,
+      );
+    }
+
     const layer = PARALLAX_LAYERS[l];
     const tile = layer.tileSize;
-    const shiftX = positiveMod(-camX * layer.factor, tile);
-    const shiftY = positiveMod(-camY * layer.factor, tile);
+    const shiftX = positiveMod(-globalCamX * layer.factor, tile);
+    const shiftY = positiveMod(-globalCamY * layer.factor, tile);
 
     const startX = shiftX - tile;
     const startY = shiftY - tile;
+
+    const targetRatio =
+      l === 0 ? farTargetRatio : l === 1 ? midTargetRatio : 1.0;
+    const layerBrightness =
+      l === 0 ? farBrightness : l === 1 ? midBrightness : nearBrightness;
+    const rampHalfWidth = l === 0 ? 0.075 : 0.1;
+    const applyLensing = l <= 1 && blackHoles !== null;
 
     for (let tx = startX; tx < width + tile; tx += tile) {
       for (let ty = startY; ty < height + tile; ty += tile) {
         for (let i = 0; i < layer.stars.length; i++) {
           const star = layer.stars[i];
-          const sx = tx + star.x;
-          const sy = ty + star.y;
-          if (sx < -24 || sx > width + 24 || sy < -24 || sy > height + 24) {
+
+          let densityFade = 1;
+          if (l < 2) {
+            if (targetRatio < star.densityThreshold - rampHalfWidth) {
+              continue;
+            }
+            densityFade = smoothstep(
+              star.densityThreshold - rampHalfWidth,
+              star.densityThreshold + rampHalfWidth,
+              targetRatio,
+            );
+            if (densityFade <= 0.015) continue;
+          }
+
+          let sx = tx + star.x;
+          let sy = ty + star.y;
+          const cullPad = applyLensing ? 72 : 24;
+          if (
+            sx < -cullPad ||
+            sx > width + cullPad ||
+            sy < -cullPad ||
+            sy > height + cullPad
+          ) {
             continue;
           }
 
-          ctx.globalAlpha = star.alpha;
+          // Seamless palette layering: sparse void stragglers stay crisp cool-white/silver,
+          // while emerging arm & cluster stars fade in smoothly with warm golden/champagne/white tints (zero color snaps)
+          let starColor = star.color;
+          if (l === 0) {
+            if (star.densityThreshold < 0.16) {
+              starColor = star.voidColor;
+            } else if (star.densityThreshold > 0.24) {
+              starColor = star.warmColor;
+            }
+          } else if (l === 1 && star.densityThreshold > 0.58) {
+            starColor = star.warmColor;
+          }
 
-          if (streakScale > 0.04 && l >= 1) {
+          let extraBrightness = 1;
+
+          // Phenomena Bleed-Through on mid-ground star layer (Remnant ionization & Magnetar EM field / pulse ripples)
+          if (l === 1 && phenomenaBleed) {
+            if (phenomenaBleed.remnant) {
+              if (i % 5 !== 0) {
+                starColor =
+                  REMNANT_MID_STAR_COLORS[i % REMNANT_MID_STAR_COLORS.length];
+              }
+              const remShimmer =
+                0.92 + 0.08 * Math.sin(worldTime * 1.35 + star.twinklePhase);
+              extraBrightness *=
+                (1 + 0.14 * phenomenaBleed.remnant.intensity) * remShimmer;
+            }
+
+            if (phenomenaBleed.magnetar) {
+              if (i % 4 !== 0) {
+                starColor =
+                  MAGNETAR_MID_STAR_COLORS[i % MAGNETAR_MID_STAR_COLORS.length];
+              }
+              const magShimmer =
+                0.88 + 0.12 * Math.sin(worldTime * 2.4 + star.twinklePhase * 1.7);
+              extraBrightness *=
+                (1 + 0.12 * phenomenaBleed.magnetar.intensity) * magShimmer;
+
+              // Live Magnetar EM pulse ripple subtly deflects & brightens mid-ground stars as the wavefront sweeps past
+              const pulses = phenomenaBleed.magnetarPulses;
+              for (let p = 0; p < pulses.length; p++) {
+                const pulse = pulses[p];
+                const pdx = sx - pulse.ox;
+                const pdy = sy - pulse.oy;
+                const pDist = Math.hypot(pdx, pdy);
+                const ringDelta = Math.abs(pDist - pulse.screenRadius);
+                if (ringDelta < pulse.screenBandWidth && pDist > 1) {
+                  const waveEnv =
+                    1 - smoothstep(0, pulse.screenBandWidth, ringDelta);
+                  const ripple = waveEnv * pulse.intensity;
+                  const shift = ripple * 5.8;
+                  sx += (pdx / pDist) * shift;
+                  sy += (pdy / pDist) * shift;
+                  extraBrightness *= 1 + ripple * 0.52;
+                  if (ripple > 0.25) {
+                    starColor = i % 2 === 0 ? '#BAE6FD' : '#E9D5FF';
+                  }
+                }
+              }
+            }
+          }
+
+          // Black Hole Gravitational Lensing distortion on far & mid background stars behind the event horizon
+          let maxLens = 0;
+          let lensBh: BlackHoleLensSource | null = null;
+          let lensDist = 0;
+          let lensAngle = 0;
+          let centerAttenuation = 1;
+
+          if (applyLensing && blackHoles) {
+            for (let b = 0; b < blackHoles.length; b++) {
+              const bh = blackHoles[b];
+              const dx = sx - bh.sx;
+              const dy = sy - bh.sy;
+              const distSq = dx * dx + dy * dy;
+              if (distSq < bh.lensRadiusSq) {
+                const dist = Math.sqrt(distSq);
+                const safeDist = Math.max(dist, 0.001);
+                const rx = dx / safeDist;
+                const ry = dy / safeDist;
+                // Point-mass Einstein thin-lens deflection smoothly windowed to zero at lensRadius
+                const rImg =
+                  0.5 * (dist + Math.sqrt(distSq + 4 * bh.einsteinRSq));
+                const windowFade = smoothstep(
+                  bh.lensRadius,
+                  bh.screenR * 1.25,
+                  dist,
+                );
+                const push = (rImg - dist) * windowFade;
+                sx += rx * push;
+                sy += ry * push;
+
+                const localLens = smoothstep(
+                  bh.lensRadius,
+                  bh.screenR * 1.05,
+                  dist,
+                );
+                if (localLens > maxLens) {
+                  maxLens = localLens;
+                  lensBh = bh;
+                  lensDist = Math.hypot(sx - bh.sx, sy - bh.sy);
+                  lensAngle = Math.atan2(sy - bh.sy, sx - bh.sx);
+                  centerAttenuation = smoothstep(
+                    bh.screenR * 0.06,
+                    bh.screenR * 0.36,
+                    dist,
+                  );
+                }
+              }
+            }
+
+            if (maxLens > 0.08) {
+              // Subtle gravitational magnification & photon-ring spectral shift near the event horizon
+              extraBrightness *= (1 + maxLens * 0.42) * centerAttenuation;
+              if (maxLens > 0.48) {
+                starColor = i % 3 === 0 ? '#FEF3C7' : '#FDE68A';
+              } else if (l === 1 && maxLens > 0.16) {
+                starColor = i % 2 === 0 ? '#DDD6FE' : '#FED7AA';
+              }
+            }
+          }
+
+          const shimmer =
+            l === 0 && armWarmth > 0.01
+              ? 1 -
+                0.08 * armWarmth +
+                0.08 * armWarmth * Math.sin(worldTime * 1.2 + star.twinklePhase)
+              : 1;
+          const finalAlpha = Math.min(
+            1,
+            star.alpha * densityFade * layerBrightness * shimmer * extraBrightness,
+          );
+          if (finalAlpha <= 0.015) continue;
+
+          if (streakScale > 0.04 && l >= 1 && maxLens < 0.25) {
+            ctx.globalAlpha = finalAlpha;
             const stretch = streakScale * (l === 2 ? 0.022 : 0.011);
-            ctx.strokeStyle = star.color;
+            ctx.strokeStyle = starColor;
             ctx.lineWidth = Math.max(1, star.size * 0.72);
             ctx.beginPath();
             ctx.moveTo(sx, sy);
             ctx.lineTo(sx - shipVx * stretch, sy - shipVy * stretch);
             ctx.stroke();
+          } else if (
+            maxLens > 0.16 &&
+            lensBh &&
+            lensDist > lensBh.screenR * 0.94
+          ) {
+            // Draw tangentially stretched Einstein-lens micro-arc wrapping gently around the black hole
+            const stretchFactor = l === 1 ? 7.4 : 5.4;
+            const arcHalf = Math.min(
+              0.28,
+              (maxLens * maxLens * (star.size * stretchFactor + 5.0)) /
+                Math.max(18, lensDist),
+            );
+            ctx.lineCap = 'round';
+            if (maxLens > 0.42) {
+              ctx.globalAlpha = finalAlpha * 0.28;
+              ctx.strokeStyle = '#FDE68A';
+              ctx.lineWidth = Math.max(2.2, star.size * 2.1);
+              ctx.beginPath();
+              ctx.arc(
+                lensBh.sx,
+                lensBh.sy,
+                lensDist,
+                lensAngle - arcHalf * 1.15,
+                lensAngle + arcHalf * 1.15,
+              );
+              ctx.stroke();
+            }
+            ctx.globalAlpha = finalAlpha;
+            ctx.strokeStyle = starColor;
+            ctx.lineWidth = Math.max(0.95, star.size * 0.92);
+            ctx.beginPath();
+            ctx.arc(
+              lensBh.sx,
+              lensBh.sy,
+              lensDist,
+              lensAngle - arcHalf,
+              lensAngle + arcHalf,
+            );
+            ctx.stroke();
           } else {
-            ctx.fillStyle = star.color;
+            if (l === 0 && star.hasHalo && farHaloStrength > 0.01) {
+              const haloSize = star.size * 2.55;
+              ctx.globalAlpha = finalAlpha * 0.24 * farHaloStrength;
+              ctx.fillStyle = star.warmColor;
+              ctx.fillRect(
+                sx - (haloSize - star.size) * 0.5,
+                sy - (haloSize - star.size) * 0.5,
+                haloSize,
+                haloSize,
+              );
+            }
+            ctx.globalAlpha = finalAlpha;
+            ctx.fillStyle = starColor;
             ctx.fillRect(sx, sy, star.size, star.size);
           }
         }
       }
     }
+
+    // Mid-ground Bio-Luminescent Spore Drift floats gently among mid-layer stars in Void Leviathan nebulae
+    if (l === 1 && bioSporeDrift) {
+      ctx.globalAlpha = 1;
+      drawBioluminescentSporeDrift(
+        ctx,
+        width,
+        height,
+        camX,
+        camY,
+        worldTime,
+        bioSporeDrift,
+      );
+    }
   }
   ctx.globalAlpha = 1;
+  ctx.lineCap = 'butt';
 }
 
 function drawCoordinateGridAndBounds(
@@ -5873,20 +7228,57 @@ export function renderUniverse(
         )
       : null;
 
-  // 1. Deep space & rich 3-layer parallax nebula clouds
-  drawNebulaBackdrop(ctx, cssWidth, cssHeight, sector, camX, camY);
+  // Sample continuous galactic star-density noise & seamless global coordinates at current camera position
+  const galacticBackdrop = sampleGalacticBackdropAtWorldPos(
+    state.globalSeed,
+    state.currentGridX,
+    state.currentGridY,
+    camX,
+    camY,
+    state.galaxyConfig,
+  );
 
-  // 2. 3-layer parallax starfields
+  // Evaluate sector phenomena bleed-through (Black Hole lensing, Supernova Remnant wisps, Magnetar flux & EM ripples)
+  const phenomenaBleed = buildPhenomenaBleedContext(
+    sector,
+    state.phenomenaState,
+    state.worldTime,
+    camX,
+    camY,
+    zoom,
+    cssWidth,
+    cssHeight,
+  );
+
+  // Evaluate mid-ground bioluminescent spore drift in thick nebulae inhabited by Void Leviathans
+  const bioSporeDrift = buildBioSporeDriftContext(sector, state.ecology);
+
+  // 1. Adaptive deep-space base, sweeping golden Milky Way band, & 3-layer parallax nebula clouds
+  drawNebulaBackdrop(
+    ctx,
+    cssWidth,
+    cssHeight,
+    sector,
+    camX,
+    camY,
+    galacticBackdrop,
+  );
+
+  // 2. Adaptive parallax starfields, phenomena bleed-through, & mid-ground bioluminescent spore drift
   drawParallaxStarfields(
     ctx,
     cssWidth,
     cssHeight,
     camX,
     camY,
+    galacticBackdrop,
+    state.worldTime,
     state.ship.vx,
     state.ship.vy,
     state.ship.cruiseActive,
     showcaseBlend > 0.2,
+    phenomenaBleed,
+    bioSporeDrift,
   );
 
   // 3. World-space geometry
